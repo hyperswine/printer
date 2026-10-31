@@ -1,0 +1,13 @@
+[
+  {
+    "id": "example",
+    "name": "Example printer",
+    "model": "A1",
+    "location": "Workshop",
+    "host": "192.0.2.10",
+    "tls_peer": "printer.example",
+    "tls_ca": "/private/path/printer-ca.pem",
+    "access_code_env": "EXAMPLE_PRINTER_ACCESS_CODE",
+    "camera": "none"
+  }
+]

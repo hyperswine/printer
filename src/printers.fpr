@@ -1,0 +1,215 @@
+# Printer telemetry and a shared workshop log, with per-tab controls.
+# The native printer-host owns authentication, persistence and LAN services.
+# This entry point retains the public-snapshot viewer for compatibility tests.
+unsafe base.
+Live = use "std/live".
+G = use "std/view".
+LJ = use "std/livejs".
+Media = use "std/browsermedia".
+List = use "std/list".
+S = use "std/string".
+File = use "std/file".
+Clock = use "std/clock".
+Config = use "std/config".
+Decode = use "std/decode".
+Json = use "std/json".
+Option = use "std/option".
+Program = use "std/program".
+UI = use "printer-dashboard/presentation".
+Care = use "printer-dashboard/care".
+CareUI = use "printer-dashboard/careview".
+CareProgram = use "printer-dashboard/careprogram".
+El = UI.element.
+Txt = G.Txt.
+Dyn = G.Dyn.
+Att = G.Att.
+Msg = Type (Tick | Expand String | Camera String | CarePanel String | CareEdit String String | CareChange String String String Int String).
+codec = @Msg.
+Sess = {sid : Int, expanded : List String, cameras : List String, carePrinter : String, careEditing : String, careNotice : String}.
+# Public allowlist only. The gateway verifies signatures and gates HTTP/WS/camera;
+# private keys, challenges and bearer sessions never enter the live model.
+Model = {printers : List Json.Value, auth : List Json.Value, generated : Int, now : Int,
+         tickUs : Int, lastTick : Int, ticks : Int, sessions : List Sess, demo : Bool, issue : String, care : CareState, careProblem : String}.
+noSess = { sid = 0, expanded = Nil, cameras = Nil, carePrinter = "", careEditing = "", careNotice = "" }.
+getSess sid m = Option.withDefault { noSess | sid = sid } (List.find (fn s -> s.sid == sid) m.sessions).
+putSess m s = { m | sessions = s :: List.filter (fn old -> old.sid != s.sid) m.sessions }.
+toggle k xs = if List.member k xs then List.filter (fn x -> x != k) xs else k :: xs.
+text k v = Option.withDefault "" (Option.andThen Json.asString (Json.field k v)).
+integer k v = Option.withDefault 0 (Option.andThen Json.asInt (Json.field k v)).
+boolean k v = Option.withDefault False (Option.andThen Json.asBool (Json.field k v)).
+number k v = Option.withDefault "—" (Option.andThen Json.asReal (Json.field k v)).
+# Bounded decimal formatting, without converting telemetry through a float.
+# Temperatures use whole degrees; rates retain one useful decimal place.
+reading places k v = case Option.andThen Json.asReal (Json.field k v) of
+    Option.None -> "—"
+  | Option.Some raw ->
+      negative = S.startsWith "-" raw;
+      unsigned = if negative then S.dropLeft 1 raw else raw;
+      parts = S.split "." unsigned;
+      whole = case parts of first :: _ -> first | _ -> "";
+      fraction = case parts of [_ , f] -> f | _ -> "";
+      digits = S.left (places + 1) (fraction + "00");
+      if strlen raw > 24 or List.length parts > 2 or strlen whole > 9 or S.contains "e" (S.toLower raw) then "—" else
+      case (S.toInt whole, S.toInt digits) of
+        (Ok n, Ok d) ->
+          scale = if places == 0 then 1 else 10;
+          rounded = n * scale + d / 10 + (if d - (d / 10) * 10 >= 5 then 1 else 0);
+          sign = if negative and rounded != 0 then "-" else "";
+          tail = rounded - (rounded / scale) * scale;
+          "{sign}{rounded / scale}{(if tail == 0 then "" else ".{tail}")}"
+      | _ -> "—".
+values k v = Option.withDefault Nil (Option.andThen Json.asList (Json.field k v)).
+validPrinter p = strlen (text "id" p) > 0 and strlen (text "name" p) > 0.
+validSnapshot v = case Option.andThen Json.asList (Json.field "printers" v) of
+    Option.None -> False
+  | Option.Some ps -> List.length ps <= 24 and List.all validPrinter ps and List.length (List.unique (List.map (text "id") ps)) == List.length ps and integer "generated_at" v > 0.
+load path m = case File.readText path of
+    Err _ -> { m | issue = "Waiting for the local printer bridge. Last known values may be out of date." }
+  | Ok raw -> (if strlen raw > 262144 then { m | issue = "Printer snapshot is too large; keeping the previous values." }
+      else case Json.parse raw of
+        Err _ -> { m | issue = "Could not read the printer snapshot; keeping the previous values." }
+      | Ok v -> (if integer "schema" v != 1 or not (validSnapshot v) then { m | issue = "Unsupported printer snapshot; keeping the previous values." }
+          else { m | printers = values "printers" v, auth = values "auth" v, generated = integer "generated_at" v, demo = boolean "demo" v, issue = "" })).
+initial : String -> Model.
+seed u = { printers = Nil, auth = Nil, generated = 0, now = Clock.now Unit, tickUs = 0, lastTick = Clock.monotonic Unit,
+                          ticks = 0, sessions = Nil, demo = False, issue = "", care = Care.empty, careProblem = "Maintenance logging is available through the native printer host." }.
+initial path = load path (seed Unit).
+update path ev m = updateWith (load path) ev m.
+updateWith refresh ev m = case ev of
+    Live.Msg 0 Tick ->
+      t = Clock.monotonic Unit;
+      next = refresh m;
+      ({ next | now = Clock.now Unit, tickUs = t - m.lastTick, lastTick = t, ticks = m.ticks + 1 }, Nil)
+  | Live.Msg sid (Expand id) ->
+      s = getSess sid m;
+      (if List.any (fn p -> text "id" p == id) m.printers then (putSess m { s | expanded = toggle id s.expanded }, Nil) else (m, Nil))
+  | Live.Msg sid (Camera id) ->
+      s = getSess sid m;
+      allowed = List.any (fn p -> text "id" p == id and boolean "camera_available" p) m.printers;
+      (if allowed then (putSess m { s | cameras = toggle id s.cameras, expanded = (if List.member id s.expanded then s.expanded else id :: s.expanded) }, Nil) else (m, Nil))
+  | Live.Msg sid (CarePanel id) ->
+      s = getSess sid m;
+      (if List.any (fn p -> text "id" p == id) m.printers then (putSess m {s | carePrinter = id, careEditing = "", careNotice = ""}, Nil) else (m, Nil))
+  | Live.Msg sid (CareEdit id target) ->
+      s = getSess sid m;
+      t = List.find (fn t -> t.id == target and t.printer == id) m.care.tasks;
+      (if not (List.any (fn p -> text "id" p == id) m.printers) or (target != "" and t == Option.None) then (m, Nil) else
+        title = Option.withDefault "" (Option.map (fn t -> t.title) t);
+        days = Option.withDefault "30" (Option.map (fn t -> str t.days) t);
+        (putSess m {s | carePrinter = id, careEditing = target, careNotice = ""},
+          [Live.Emit sid "locals" (Json.render (Json.object [("careTitle",Json.Text title),("careDays",Json.Text days),("careTab",Json.Text "tasks")]))]))
+  | Live.Left sid -> ({ m | sessions = List.filter (fn s -> s.sid != sid) m.sessions }, Nil)
+  | _ -> (m, Nil).
+subs ms m = [Live.Every ms Tick].
+project sid m = { printers = m.printers, now = m.now, generated = m.generated, tickUs = m.tickUs, ticks = m.ticks,
+                   demo = m.demo, issue = m.issue, care = m.care, careProblem = m.careProblem, session = getSess sid m }.
+age now at = if at <= 0 then "No report yet" else "{(if now > at then now - at else 0)}s ago".
+stale v = v.generated == 0 or v.now - v.generated > 5 or strlen v.issue > 0.
+link p v = if stale v then "STALE" else text "connection" p.
+pill attrs s = El "span" attrs [Txt s].
+metric title value suffix = El "div" UI.metric [El "dt" UI.term [Txt title], El "dd" UI.value [Dyn value, El "small" UI.unit [Txt suffix]]].
+row title value = El "div" Nil [El "dt" UI.rowTerm [Txt title], El "dd" UI.rowValue [Dyn value]].
+button label msg attrs = El "button" (G.send codec msg :: Att "type" "button" :: List.append UI.button attrs) [Txt label].
+printerAlert a = El "li" (List.append UI.printerAlert (UI.alertTone (text "severity" a)))
+  [El "strong" Nil [Dyn (text "title" a)],
+   El "p" UI.footnote [Dyn "{text "source" a} · {text "severity" a} · {text "code" a}"],
+   El "a" [Att "href" (text "url" a), Att "target" "_blank", Att "rel" "noopener noreferrer"] [Txt "Bambu troubleshooting ↗"]].
+printerAlerts v p =
+  items = values "alerts" p;
+  expanded = List.member (text "id" p) v.session.expanded;
+  uncertain = link p v != "ONLINE";
+  paused = text "state" p == "PAUSE";
+  failed = text "state" p == "FAILED";
+  El "section" (Att "aria-label" "Printer alerts" :: Att "aria-live" "polite" :: UI.printerAlerts)
+    [El "strong" [UI.text 12] [Txt "Printer alerts", Dyn (if uncertain then " · last known" else "")],
+     El "p" (UI.hidden (not paused and not failed) :: UI.notice) [Dyn (if failed then "Print failed. Check the printer before retrying." else "Print paused. Check the printer and feed path before resuming.")],
+     El "p" (UI.hidden (not (boolean "fault_data_problem" p)) :: UI.notice) [Txt "An invalid fault update was ignored; previous alerts are retained."],
+     El "ul" UI.alertList (List.map printerAlert (List.take (if expanded then 33 else 3) items)),
+     El "p" (UI.hidden (expanded or List.length items <= 3) :: UI.footnote) [Dyn "{List.length items - 3} more alerts — View details to see all."],
+     El "p" (UI.hidden (List.length items != 0) :: UI.footnote)
+       [Dyn (if uncertain then "Fault state may be out of date." else if not (boolean "print_error_reported" p) and not (boolean "hms_reported" p) then "Waiting for printer fault data." else "No active faults reported.")],
+     El "p" UI.footnote [Dyn (if boolean "hms_reported" p then "" else "HMS data not yet reported. "), Txt "A spool tangle may not be detected. Use Care & print log for observed issues."]].
+card v p =
+  id = text "id" p;
+  expanded = List.member id v.session.expanded;
+  camera = List.member id v.session.cameras;
+  available = boolean "camera_available" p;
+  connection = link p v;
+  progress = integer "progress" p;
+  G.key id (El "article" UI.card
+    [ El "div" UI.cardHead
+        [ El "div" UI.identity [El "span" (Att "aria-hidden" "true" :: UI.mark) [Txt "▤"], El "div" Nil
+            [El "h2" UI.heading [Dyn (text "name" p)], El "p" [UI.muted, UI.text 12] [Dyn (text "model" p), Txt " · ", Dyn (text "location" p)]]]
+        , pill ((if connection == "ONLINE" then UI.online else UI.offline) :: UI.badge) connection ]
+    , El "div" UI.jobLine [El "strong" UI.jobState [Dyn (text "state" p)], El "span" [UI.muted] [Dyn (text "remaining" p)]]
+    , El "p" UI.jobName [Dyn (text "job" p)]
+    , printerAlerts v p
+    , El "div" (List.append UI.progress [Att "role" "progressbar", Att "aria-valuemin" "0", Att "aria-valuemax" "100", Att "aria-valuenow" (str progress), Att "aria-label" "Print progress"])
+        [El "div" (UI.progressFill progress) Nil]
+    , El "div" UI.progressLabel [Dyn "{progress}%", El "span" [UI.muted] [Dyn (text "layers" p)]]
+    , El "dl" UI.metrics [metric "Nozzle" (reading 0 "nozzle" p) "°C", metric "Bed" (reading 0 "bed" p) "°C", metric "Reports" (reading 1 "report_hz" p) "Hz"]
+    , El "div" UI.freshness [El "span" UI.pulse Nil, Txt "Last report ", Dyn (age v.now (integer "last_report" p)), Txt " · ", Dyn (text "wifi" p)]
+    , El "div" UI.actions
+        [button (if expanded then "Hide details ↑" else "View details ↓") (Expand id)
+            (Att "aria-expanded" (if expanded then "true" else "false") :: Att "aria-controls" "details-{id}" :: UI.quiet)
+        , El "button" (List.append UI.button (List.append (UI.camera camera available)
+            [G.send codec (Camera id), Att "type" "button", Att "role" "switch", Att "aria-checked" (if camera then "true" else "false"), Att "aria-disabled" (if available then "false" else "true")]))
+            [El "span" (Att "aria-hidden" "true" :: UI.cameraDot camera) Nil, Txt (if camera then "Camera on" else "Camera off")]]
+    , El "div" actionsCare [button "Care & print log" (CarePanel id) UI.quiet,
+        El "span" [UI.muted, UI.text 11] [Dyn "{List.length (List.filter (fn t -> t.printer == id and Care.isDue v.now t) v.care.tasks)} due · {List.length (List.filter (fn i -> i.printer == id and not i.resolved) v.care.issues)} open issues"]]
+    , El "section" (Att "id" "details-{id}" :: UI.hidden (not expanded) :: UI.details)
+        [El "dl" UI.detailGrid
+          [row "Nozzle target" (reading 0 "nozzle_target" p + " °C"), row "Bed target" (reading 0 "bed_target" p + " °C"), row "Print error" (text "error" p), row "Filament" (text "filament" p), row "Active spool" (text "filament_source" p), row "Reports received" (number "reports" p), row "Last report (UTC)" (text "last_report_iso" p)]
+        , El "p" UI.notice [Dyn (text "note" p)]
+        , El "div" [UI.divider, UI.hidden (not camera)]
+          [El "div" UI.cameraHeading [Dyn (if text "camera_mode" p == "snapshot" then "PERIODIC SNAPSHOTS" else "LIVE VIEW"), El "span" [UI.muted] [Dyn (if text "camera_mode" p == "snapshot" then "About every 10 seconds" else "Native camera cadence")]]
+          , El "div" (List.append UI.cameraHost [Att "data-camera-id" id, Att "data-camera-mode" (text "camera_mode" p), Att "data-camera-on" (if camera and expanded then "true" else "false"), Att "aria-label" "Camera view from {text "name" p}"]) Nil
+          , El "p" (Att "data-camera-status" id :: UI.footnote) [Txt "Camera is off"]
+          , El "p" UI.footnote [Txt "Stream: ", Dyn (text "camera_state" p), Txt " · ", Dyn (reading 1 "camera_hz" p), Txt " Hz · last frame ", Dyn (age v.now (integer "camera_last_frame" p))]
+          , El "p" UI.footnote [Txt "Camera sleeps when this tab is hidden. A printer camera may update slowly; telemetry is the source of truth."]]]]).
+palette = {bg = G.Rgb 246 245 240, ink = G.Rgb 38 51 46, dim = G.Rgb 116 128 120,
+  card = G.Rgb 255 254 250, panel = G.Rgb 255 254 250, line = G.Rgb 228 231 223}.
+frame = [G.theme palette, G.utilities [G.MinHeight (G.Vh 100), G.ColourScheme G.LightScheme,
+  G.Background (G.ThemeColour G.Bg), G.Foreground (G.ThemeColour G.Ink),
+  G.DefineColour (G.NamedToken "paper") palette.card, G.DefineColour (G.NamedToken "muted") palette.dim,
+  G.DefineColour (G.NamedToken "green") (G.Rgb 38 108 81), G.DefineColour (G.NamedToken "orange") (G.Rgb 189 113 58)]].
+view ms sid v = G.renderStyled (El "div" frame [El "main" UI.page
+  [ El "header" UI.header
+      [El "div" Nil [El "p" UI.eyebrow [Txt "LOCAL WORKSHOP / PRINTERS"], El "h1" UI.title [Txt "Print room"], El "p" UI.subtitle [Txt "A quiet view of what’s happening on the beds."]]
+      , El "div" UI.pills [pill UI.badge "READ ONLY", pill (UI.hidden (not v.demo) :: UI.demo :: UI.badge) "DEMO DATA",
+          El "button" (List.append UI.button (List.append UI.quiet [Att "type" "button", Att "data-sign-out" "true"])) [Txt "Sign out"]]]
+  , El "section" (Att "aria-label" "Dashboard health" :: UI.overview)
+      [El "div" Nil [El "strong" [UI.u [G.Foreground UI.ink]] [Dyn (str (List.length v.printers))], Txt " printers"]
+      , El "div" Nil [Txt "Refresh ", El "strong" [UI.u [G.Foreground UI.ink]] [Txt "{ms} ms"], Txt " · observed ", Dyn "{v.tickUs / 1000} ms"]
+      , El "div" (UI.health (stale v)) [Dyn (if stale v then "Bridge stale / unavailable" else "Bridge connected")]
+      , El "div" [Att "id" "lv-link", UI.muted] [Txt "live"]]
+  , El "p" (Att "role" "status" :: UI.hidden (strlen v.issue == 0) :: UI.banner) [Dyn v.issue]
+  , CareUI.reminders v
+  , El "section" (Att "aria-label" "Printers" :: UI.cards) (List.map (card v) v.printers)
+  , CareUI.panel codec CarePanel CareEdit CareChange v
+  , El "p" (UI.hidden (List.length v.printers != 0) :: UI.empty) [Txt "No printers yet. Start the bridge in demo mode or configure your local printers."]
+  , El "footer" UI.footer [Txt "FP-RISC · Printer controls are read only. Workshop notes are shared and saved locally. No print, motion or temperature commands."]]]).
+actionsCare = [UI.flex, UI.between, UI.u [G.Gap (G.Px 10), G.MarginTop (G.Px 12), G.FlexWrap G.Wrap]].
+setting d k v = case Decode.run (Decode.field k d) v of Ok x -> x | Err why -> Program.fail 2 "printers: {why}".
+main = case Config.load { defaults = Json.object [("port", Json.Integer 6732), ("address", Json.Text "127.0.0.1"), ("status", Json.Text "printers-status.json"), ("store", Json.Text "printers.kvlog"), ("poll-ms", Json.Integer 1000)], file = Option.None, envPrefix = "PRINTERS_", args = Program.args Unit } of
+    Err why -> Program.fail 2 "printers: {why}"
+  | Ok v ->
+      ms = setting Decode.int "poll-ms" v;
+      (if ms < 250 or ms > 10000 then Program.fail 2 "printers: poll-ms must be 250..10000" else
+        path = setting Decode.string "status" v;
+        cfg = { Live.defaults | port = setting Decode.int "port" v, address = setting Decode.string "address" v, store = setting Decode.string "store" v, journal = False, title = "Print room", script = strcat (LJ.src Unit) cameraScript };
+        _ = Live.serveProjectedBody UI.document cfg { init = initial path, update = update path, subs = subs ms, fields = Nil, codec = codec, project = project, same = (fn a b -> a == b), cache = Unit, view = (fn sid v cache -> (view ms sid v, Unit)), css = css };
+        0).
+
+# Local rules travel with the view; no global or component stylesheet.
+css v = "".
+cameraScript = Media.programWithReconnect {attribute = "data-camera-mode", value = "snapshot", delayMs = 10000,
+  connected = "Snapshot preview · refreshes about every 10s", failed = "Snapshot unavailable · retrying in 10s"}
+  {delayMs = 1000, maxDelayMs = 10000, failed = "Camera interrupted · reconnecting…"}
+  {hostAttribute = "data-camera-id", onAttribute = "data-camera-on",
+  statusAttribute = "data-camera-status", rootId = "lv-root", linkId = "lv-link",
+  routePrefix = "/camera/", routeSuffix = ".mjpg",
+  image = El "img" [UI.u [G.Display G.Block, G.Width (G.Pct 100), G.Height (G.Pct 100), G.AspectRatio 16 9, G.ObjectFit G.Contain, G.Radius (G.Px 8)]] Nil,
+  labels = {off = "Camera is off", paused = "Camera paused while this tab is hidden or disconnected",
+    connecting = "Connecting to camera…", connected = "Camera connected · native frame rate",
+    failed = "Camera unavailable. Switch off and on to retry."}}.

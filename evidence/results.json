@@ -1,0 +1,16 @@
+{
+  "passed": true,
+  "runner": "Sol",
+  "checks": [
+    "care policy",
+    "native gateway health",
+    "unauthenticated refusal",
+    "login page",
+    "Ed25519 challenge/sign/verify",
+    "authenticated demo telemetry",
+    "challenge replay refusal",
+    "logout/revocation",
+    "owned cleanup"
+  ],
+  "livePrintersTested": false
+}
