@@ -23,8 +23,9 @@ El = UI.element.
 Txt = G.Txt.
 Dyn = G.Dyn.
 Att = G.Att.
-Msg = Type (Tick | Expand String | Camera String | CarePanel String | CareEdit String String | CareChange String String String Int String).
+Msg = Type (Tick | SnapshotLoaded Bool String Int Int | Expand String | Camera String | CarePanel String | CareEdit String String | CareChange String String String Int String).
 codec = @Msg.
+CareEditClient = {careTab : String, careTitle : String, careDays : String}.
 Sess = {sid : Int, expanded : List String, cameras : List String, carePrinter : String, careEditing : String, careNotice : String}.
 # Public allowlist only. The gateway verifies signatures and gates HTTP/WS/camera;
 # private keys, challenges and bearer sessions never enter the live model.
@@ -63,23 +64,42 @@ validPrinter p = strlen (text "id" p) > 0 and strlen (text "name" p) > 0.
 validSnapshot v = case Option.andThen Json.asList (Json.field "printers" v) of
     Option.None -> False
   | Option.Some ps -> List.length ps <= 24 and List.all validPrinter ps and List.length (List.unique (List.map (text "id") ps)) == List.length ps and integer "generated_at" v > 0.
+applySnapshot ok raw m =
+  if not ok then { m | issue = "Waiting for the local printer bridge. Last known values may be out of date." }
+  else if strlen raw > 262144 then { m | issue = "Printer snapshot is too large; keeping the previous values." }
+  else case Json.parse raw of
+      Err _ -> { m | issue = "Could not read the printer snapshot; keeping the previous values." }
+    | Ok v ->
+        if integer "schema" v != 1 or not (validSnapshot v) then
+          { m | issue = "Unsupported printer snapshot; keeping the previous values." }
+        else
+          { m | printers = values "printers" v, auth = values "auth" v, generated = integer "generated_at" v, demo = boolean "demo" v, issue = "" }.
 load path m = case File.readText path of
-    Err _ -> { m | issue = "Waiting for the local printer bridge. Last known values may be out of date." }
-  | Ok raw -> (if strlen raw > 262144 then { m | issue = "Printer snapshot is too large; keeping the previous values." }
-      else case Json.parse raw of
-        Err _ -> { m | issue = "Could not read the printer snapshot; keeping the previous values." }
-      | Ok v -> (if integer "schema" v != 1 or not (validSnapshot v) then { m | issue = "Unsupported printer snapshot; keeping the previous values." }
-          else { m | printers = values "printers" v, auth = values "auth" v, generated = integer "generated_at" v, demo = boolean "demo" v, issue = "" })).
+    Err _ -> applySnapshot False "" m
+  | Ok raw -> applySnapshot True raw m.
+readSnapshot path =
+  mono = Clock.monotonic Unit;
+  now = Clock.now Unit;
+  case File.readText path of
+      Err _ -> SnapshotLoaded False "" mono now
+    | Ok raw -> SnapshotLoaded True raw mono now.
 initial : String -> Model.
 seed u = { printers = Nil, auth = Nil, generated = 0, now = Clock.now Unit, tickUs = 0, lastTick = Clock.monotonic Unit,
                           ticks = 0, sessions = Nil, demo = False, issue = "", care = Care.empty, careProblem = "Maintenance logging is available through the native printer host." }.
 initial path = load path (seed Unit).
-update path ev m = updateWith (load path) ev m.
+update path ev m = case ev of
+    Live.Msg 0 Tick -> (m, [Live.Run (fn u -> readSnapshot path)])
+  | _ -> updatePure ev m.
 updateWith refresh ev m = case ev of
     Live.Msg 0 Tick ->
       t = Clock.monotonic Unit;
       next = refresh m;
       ({ next | now = Clock.now Unit, tickUs = t - m.lastTick, lastTick = t, ticks = m.ticks + 1 }, Nil)
+  | _ -> updatePure ev m.
+updatePure ev m = case ev of
+    Live.Msg 0 (SnapshotLoaded ok raw mono now) ->
+      next = applySnapshot ok raw m;
+      ({ next | now = now, tickUs = mono - m.lastTick, lastTick = mono, ticks = m.ticks + 1 }, Nil)
   | Live.Msg sid (Expand id) ->
       s = getSess sid m;
       (if List.any (fn p -> text "id" p == id) m.printers then (putSess m { s | expanded = toggle id s.expanded }, Nil) else (m, Nil))
@@ -97,7 +117,7 @@ updateWith refresh ev m = case ev of
         title = Option.withDefault "" (Option.map (fn t -> t.title) t);
         days = Option.withDefault "30" (Option.map (fn t -> str t.days) t);
         (putSess m {s | carePrinter = id, careEditing = target, careNotice = ""},
-          [Live.Emit sid "locals" (Json.render (Json.object [("careTitle",Json.Text title),("careDays",Json.Text days),("careTab",Json.Text "tasks")]))]))
+          [Live.setClient sid [G.assign @CareEditClient.careTitle title, G.assign @CareEditClient.careDays days, G.assign @CareEditClient.careTab "tasks"]]))
   | Live.Left sid -> ({ m | sessions = List.filter (fn s -> s.sid != sid) m.sessions }, Nil)
   | _ -> (m, Nil).
 subs ms m = [Live.Every ms Tick].
