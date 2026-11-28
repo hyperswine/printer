@@ -12,7 +12,7 @@ build u =
 start arguments =
   _ = build Unit;
   C.live (["./build/printer"] + arguments).
-> case args Unit of
+>! case args Unit of
     ["build"] -> build Unit
   | "run" :: arguments -> _ = start arguments; Unit
   | ["demo"] -> _ = D.ensure Unit; _ = start ["--demo","--auth=data/auth.json","--store=data/printer.kvlog"]; Unit

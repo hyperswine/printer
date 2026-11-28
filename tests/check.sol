@@ -2,7 +2,7 @@
 C = use "../scripts/common".
 W = use "../scripts/webtest".
 D = use "../scripts/demo".
-J = use "sol/lib/json".
+J = use "std/jsondoc".
 H = use "sol/lib/http".
 cookie response = case H.header "set-cookie" (W.headers response) of
     line :: rest -> (Str.split 59 line) ! 0
@@ -34,7 +34,7 @@ runChecks u =
   parsed = C.need (J.parse (W.body challenge));
   _ = C.writeText "{scratch}/message" (field "message" parsed);
   _ = C.command [openssl,"pkeyutl","-sign","-rawin","-inkey","{scratch}/demo-key.pem","-in","{scratch}/message","-out","{scratch}/signature"];
-  proof = J.JObj [("id",J.JStr (field "id" parsed)),("signature",J.JStr (Base64.encode (C.readBytes "{scratch}/signature")))];
+  proof = J.JObj [("id",J.JStr (field "id" parsed)),("signature",J.JStr (Base64.encode (C.readBytesNow "{scratch}/signature")))];
   verified = post origin "/auth/verify" (cookie challenge) proof;
   _ = C.check "Ed25519 login failed" (W.status verified == 200);
   session = cookie verified;
@@ -52,4 +52,4 @@ runChecks u =
     ("checks",J.JArr (List.map J.JStr ["care policy","native gateway health","unauthenticated refusal","login page","Ed25519 challenge/sign/verify",
       "authenticated demo telemetry","challenge replay refusal","logout/revocation","owned cleanup"])),
     ("livePrintersTested",J.JBool False)]).
-> runChecks Unit.
+>! runChecks Unit.
