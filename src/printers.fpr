@@ -32,8 +32,8 @@ Sess = {sid : Int, expanded : List String, cameras : List String, carePrinter : 
 Model = {printers : List Json.Value, auth : List Json.Value, generated : Int, now : Int,
          tickUs : Int, lastTick : Int, ticks : Int, sessions : List Sess, demo : Bool, issue : String, care : CareState, careProblem : String}.
 noSess = { sid = 0, expanded = Nil, cameras = Nil, carePrinter = "", careEditing = "", careNotice = "" }.
-getSess sid m = Option.withDefault { noSess | sid = sid } (List.find (fn s -> s.sid == sid) m.sessions).
-putSess m s = { m | sessions = s :: List.filter (fn old -> old.sid != s.sid) m.sessions }.
+getSess sid m = Live.sessionGet (fn s -> s.sid) (fn id -> { noSess | sid = id }) sid m.sessions.
+putSess m s = { m | sessions = Live.sessionPut (fn x -> x.sid) s m.sessions }.
 toggle k xs = if List.member k xs then List.filter (fn x -> x != k) xs else k :: xs.
 text k v = Option.withDefault "" (Option.andThen Json.asString (Json.field k v)).
 integer k v = Option.withDefault 0 (Option.andThen Json.asInt (Json.field k v)).
@@ -118,7 +118,7 @@ updatePure ev m = case ev of
         days = Option.withDefault "30" (Option.map (fn t -> str t.days) t);
         (putSess m {s | carePrinter = id, careEditing = target, careNotice = ""},
           [Live.setClient sid [G.assign @CareEditClient.careTitle title, G.assign @CareEditClient.careDays days, G.assign @CareEditClient.careTab "tasks"]]))
-  | Live.Left sid -> ({ m | sessions = List.filter (fn s -> s.sid != sid) m.sessions }, Nil)
+  | Live.Left sid -> ({ m | sessions = Live.sessionDrop (fn s -> s.sid) sid m.sessions }, Nil)
   | _ -> (m, Nil).
 subs ms m = [Live.Every ms Tick].
 project sid m = { printers = m.printers, now = m.now, generated = m.generated, tickUs = m.tickUs, ticks = m.ticks,
