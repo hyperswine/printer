@@ -3,6 +3,7 @@ Care = use "../src/printer-dashboard/care".
 J = use "std/json".
 L = use "std/list".
 P = use "std/program".
+F = use "std/file".
 check label yes = if yes then Unit else P.fail 1 "FAIL: {label}".
 need result = case result of Ok value -> value | Err why -> P.fail 1 why.
 refused result = case result of Err _ -> True | _ -> False.
@@ -46,4 +47,14 @@ main =
   s10 = need (Care.apply 200008 ["a1"] "task" "a1" "a1-plate" 9 (draft "Plate check" "2" "Changed cadence" "" "" "Other" "") s9);
   _ = check "editing interval does not complete task" (L.any (fn t -> t.id == "a1-plate" and t.done == 200004 and t.due == 200004 + 2 * 86400) s10.tasks);
   _ = check "final state validates" (Care.valid s10);
+  # The staged save: begin -> stage -> publish leaves the log, its .bak, and no temp files.
+  path = "build/care-save-check.json";
+  _ = L.map (fn p -> if F.exists p then F.remove p else Ok Unit) [path, "{path}.bak", "{path}.tmp", "{path}.bak.tmp"];
+  opened = need (Care.open path 100000 ps);
+  _ = check "first save publishes without a backup" (F.exists path and not (F.exists "{path}.bak") and not (F.exists "{path}.tmp"));
+  s11 = need (Care.apply 200009 ["a1"] "issue" "a1" "" 0 raw opened);
+  _ = need (Care.save path s11);
+  _ = check "second save publishes and keeps the prior snapshot" (Care.read path == Ok s11 and Care.read "{path}.bak" == Ok opened);
+  _ = check "no staging files left behind" (not (F.exists "{path}.tmp") and not (F.exists "{path}.bak.tmp"));
+  _ = check "stale revision is not saved" (refused (Care.save path s11) and Care.read path == Ok s11);
   print "printer care policy: passed".

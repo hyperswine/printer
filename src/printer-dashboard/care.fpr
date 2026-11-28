@@ -72,14 +72,42 @@ save path state =
   previous = if F.exists path then case read path of Ok old -> if old.rev + 1 == state.rev then Ok Unit else Err "The on-disk log changed. Restart and review it before saving." | Err why -> Err why
     else if state.rev == 0 and not (F.exists "{path}.bak") then Ok Unit else Err "The maintenance log disappeared. Restore it before saving.";
   case previous of Err why -> Err why | Ok _ -> write path state.
+# A save is a staged transaction: begin writes {path}.tmp, stage moves the
+# current log to .bak, publish renames the new snapshot into place. The tokens
+# are linear, so once begin succeeds every path must publish or abort; a
+# forgotten finish is a compile error, not a stray .tmp file.
+Staging 1 = Type (Staging String).
+Staged 1 = Type (Staged String).
+Begun 1 = Type (Begun Staging | NotBegun String).
+Prepared 1 = Type (Ready Staged | Blocked Staging String).
+begin path raw = case F.writeText "{path}.tmp" raw of
+    Err _ -> NotBegun "Could not save maintenance log. Your draft has been kept."
+  | Ok _ -> Begun (Staging path).
+stage staging = Staging path = staging;
+  case (if F.exists path then F.copy path "{path}.bak.tmp" else Ok Unit) of Err _ -> Blocked (Staging path) "Could not preserve the previous log. Nothing was changed." | Ok _ ->
+  case (if F.exists path then F.rename "{path}.bak.tmp" "{path}.bak" else Ok Unit) of Err _ -> Blocked (Staging path) "Could not update the log backup. Nothing was changed." | Ok _ ->
+  Ready (Staged path).
+# Best effort: the save already failed, and the next begin overwrites both.
+scrap path =
+  _ = (if F.exists "{path}.tmp" then F.remove "{path}.tmp" else Ok Unit);
+  _ = (if F.exists "{path}.bak.tmp" then F.remove "{path}.bak.tmp" else Ok Unit);
+  Unit.
+abort : Staging -> String -> Result Unit String.
+abort staging why = Staging path = staging; _ = scrap path; Err why.
+publish : Staged -> Result Unit String.
+publish staged = Staged path = staged;
+  case F.rename "{path}.tmp" path of
+    Err _ -> _ = scrap path; Err "Could not replace maintenance log. Your draft has been kept."
+  | Ok _ -> Ok Unit.
 write path state =
   raw = encoded state;
   if not (valid state) then Err "The log update failed validation. Your draft has been kept." else
   if strlen raw > 8388608 then Err "Log is full. Export and archive it before adding more entries." else
-  case F.writeText "{path}.tmp" raw of Err _ -> Err "Could not save maintenance log. Your draft has been kept." | Ok _ ->
-  case (if F.exists path then F.copy path "{path}.bak.tmp" else Ok Unit) of Err _ -> Err "Could not preserve the previous log. Nothing was changed." | Ok _ ->
-  case (if F.exists path then F.rename "{path}.bak.tmp" "{path}.bak" else Ok Unit) of Err _ -> Err "Could not update the log backup. Nothing was changed." | Ok _ ->
-  case F.rename "{path}.tmp" path of Err _ -> Err "Could not replace maintenance log. Your draft has been kept." | Ok _ -> Ok Unit.
+  case begin path raw of
+      NotBegun why -> Err why
+    | Begun staging -> case stage staging of
+        Blocked held why -> abort held why
+      | Ready staged -> publish staged.
 open path now printers = if F.exists path then read path else if F.exists "{path}.bak" then Err "Maintenance log is missing but a backup exists. Restore it before enabling writes." else
   state = initial now printers;
   case save path state of Ok _ -> Ok state | Err why -> Err why.
