@@ -23,7 +23,11 @@ El = UI.element.
 Txt = G.Txt.
 Dyn = G.Dyn.
 Att = G.Att.
-Msg = Type (Tick | SnapshotLoaded Bool String Int Int | Expand String | Camera String | CarePanel String | CareEdit String String | CareChange String String String Int String).
+# HostRefreshed and CareDone are printer-host's replies to its Live.Run
+# commands (sid 0 only): the registry snapshot (JSON text), the maintenance
+# log, the monotonic and wall clocks; and a care change's outcome for a session.
+Msg = Type (Tick | SnapshotLoaded Bool String Int Int | Expand String | Camera String | CarePanel String | CareEdit String String | CareChange String String String Int String
+          | HostRefreshed String CareReply Int Int | CareDone Int String CareReply).
 codec = @Msg.
 CareEditClient = {careTab : String, careTitle : String, careDays : String}.
 Sess = {sid : Int, expanded : List String, cameras : List String, carePrinter : String, careEditing : String, careNotice : String}.

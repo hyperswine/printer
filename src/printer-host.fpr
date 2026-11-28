@@ -110,21 +110,40 @@ model registry care =
   m = View.seed Unit;
   notes = Care.get care;
   {m | printers = View.values "printers" value, auth = View.values "auth" value, generated = View.integer "generated_at" value, demo = View.boolean "demo" value, issue = "", care = notes.state, careProblem = notes.problem}.
-update registry care event m =
-  (next, commands) = View.updateWith (fn old -> old) event m;
-  notes = case event of
-    Live.Msg sid (View.CareChange action printer target revision raw) -> if sid > 0 then Care.change care action printer target revision raw else Care.get care
-  | _ -> Care.get care;
-  withCare = {next | care = (if notes.problem == "" then notes.state else next.care), careProblem = notes.problem};
-  changed = case event of
-    Live.Msg sid (View.CareChange _ _ _ _ _) ->
-      s = View.getSess sid withCare;
-      View.putSess withCare {s | careNotice = notes.notice}
-  | _ -> withCare;
-  value = Registry.get registry;
-  cleared = case event of Live.Msg sid (View.CareChange _ _ _ _ raw) -> if notes.saved then [Live.Emit sid "care-saved" raw] else Nil | _ -> Nil;
-  (if View.validSnapshot value then {changed | printers = View.values "printers" value, auth = View.values "auth" value, generated = View.integer "generated_at" value,
-    demo = View.boolean "demo" value, issue = ""} else {changed | issue = "Native register unavailable; retaining last values."}, L.append commands cleared).
+# `update` is pure: the registry snapshot, the maintenance log and the clock
+# are read by a Live.Run command on each Tick, and a care change (which saves
+# the log file) is a Live.Run command too; each answers a message (sid 0).
+# Replies can arrive out of order, so a care state older than the one held
+# (by its revision) and a registry snapshot older than the one held are not
+# adopted.
+update registry care event m = case event of
+    Live.Msg 0 View.Tick -> (m, [Live.Run (fn u -> refresh registry care)])
+  | Live.Msg 0 (View.HostRefreshed raw notes mono now) ->
+      ticked = {m | now = now, tickUs = mono - m.lastTick, lastTick = mono, ticks = m.ticks + 1};
+      (withSnapshot raw (withCare notes ticked), Nil)
+  | Live.Msg sid (View.CareChange action printer target revision raw) ->
+      (if sid > 0 then (m, [Live.Run (fn u -> View.CareDone sid raw (Care.change care action printer target revision raw))]) else (m, Nil))
+  | Live.Msg 0 (View.CareDone sid raw notes) ->
+      next = withCare notes m;
+      s = View.getSess sid next;
+      (View.putSess next {s | careNotice = notes.notice}, if notes.saved then [Live.Emit sid "care-saved" raw] else Nil)
+  | _ -> View.updatePure event m.
+# the work of a Tick, in its own actor: blocking calls are fine here
+refresh registry care =
+  raw = J.render (Registry.get registry);
+  notes = Care.get care;
+  View.HostRefreshed raw notes (Clock.monotonic Unit) (Clock.now Unit).
+withCare notes m =
+  care = if notes.problem == "" and notes.state.rev >= m.care.rev then notes.state else m.care;
+  {m | care = care, careProblem = notes.problem}.
+withSnapshot raw m = case J.parse raw of
+    Ok value ->
+      if View.validSnapshot value and View.integer "generated_at" value >= m.generated then
+        {m | printers = View.values "printers" value, auth = View.values "auth" value, generated = View.integer "generated_at" value,
+          demo = View.boolean "demo" value, issue = ""}
+      else if View.validSnapshot value then m
+      else {m | issue = "Native register unavailable; retaining last values."}
+  | Err _ -> {m | issue = "Native register unavailable; retaining last values."}.
 exportAssets path =
   _ = need (F.writeText "{path}/printer_login.js" ("// Generated from FP-RISC printer-dashboard/loginprogram.\n" + LoginProgram.src Unit));
   _ = need (F.writeText "{path}/printer_session.js" ("// Generated from FP-RISC printer-dashboard/sessionprogram.\n" + SessionProgram.src Unit));
