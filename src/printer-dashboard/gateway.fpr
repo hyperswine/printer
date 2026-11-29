@@ -183,7 +183,7 @@ handle cfg raw peer me = case Sock.adopt 16384 (ST.Stream raw) of
         else if req.path == "/" then
           # The view host is an actor, not an external program. Fetch bounded HTML.
           q = {method = "GET", url = "http://127.0.0.1:{cfg.viewPort}/", headers = Nil, body = ""};
-          (case HC.request {HC.defaults | bodyBytes = 2097152, timeoutMs = 3000} q of
+          (case HC.clientRequest {HC.defaults | bodyBytes = 2097152, timeoutMs = 3000} q of
             Err _ -> text 503 "View unavailable\n" c1
           | Ok r -> gated cfg token expected (response 200 "text/html; charset=utf-8" r.body Nil) c1)
         else if req.path == "/ws" then proxy local token expected cfg.viewPort req.target "" req c1
