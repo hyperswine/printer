@@ -1,44 +1,49 @@
 # Public HTTP gateway in FP-RISC. Private Live/camera services are actors in
 # the same process. Checked byte relays preserve protocols and recheck sessions.
-Auth = use "std/sessionauth".
-PT = use "std/printertelemetry".
+Auth = use "sessionauth".
+PT = use "printertelemetry".
 A = use "std/actor".
 T = use "std/transport".
-Sock = use "std/sockettransport".
-Connect = use "std/connect".
-DNS = use "std/resolver".
-H = use "std/httpcore".
-HC = use "std/httpclient".
-MJ = use "std/mjpeg".
+H = use "std/http".
+MJ = use "../lib/mjpeg".
 J = use "std/json".
 L = use "std/list".
 S = use "std/string".
 O = use "std/option".
-N = use "std/osnet".
-IO = use "std/osio".
+N = use "std/os".
+IO = use "std/os".
 ST = use "std/stream".
 Clock = use "std/clock".
 Camera = use "cameraservice".
 cookieName = "print_room_session".
 bindingName = "print_room_challenge".
 Sys.alive : Int -> Bool .
-Request = {method : String, path : String, target : String, headers : List (String, String), body : String}.
-budget ms = case Sock.forMs ms of Ok b -> b | Err _ -> error "gateway: invalid budget".
+Request = Record {method : String, path : String, target : String, headers : List (String, String), body : String}.
+budget ms = case T.forMs ms of Ok b -> b | Err _ -> error "gateway: invalid budget".
 now u = Sys.timeUs Unit / 1000.
 header name request = O.withDefault "" (H.header name request).
 cookie name request =
   pieces = S.split ";" (header "cookie" request);
   matches = L.filterMap (fn piece -> part = S.trim piece; at = strIndexOf "=" part;
     if at < 0 or S.left at part != name then O.None else O.Some (S.dropLeft (at + 1) part)) pieces;
-  case matches of [value] -> if HC.controls value 0 or S.contains " " value then "" else value | _ -> "".
+  case matches of [value] -> if H.controls value 0 or S.contains " " value then "" else value | _ -> "".
+# A link followed from another site: a top-level GET for a document. It changes
+# nothing and may arrive cross-site; every other cross-site request is refused.
+# A cross-site POST navigation names its Origin, which the check below refuses.
+pageVisit request = header "sec-fetch-mode" request == "navigate" and header "sec-fetch-dest" request == "document".
 origin configured localPort request =
   authority = case S.split "://" configured of [_, host] -> host | _ -> "";
   host = header "host" request;
   expected = if host == authority then configured else
     if host == "127.0.0.1:{localPort}" or host == "localhost:{localPort}" then "http://{host}" else "";
   given = header "origin" request;
-  if expected == "" or (given != "" and given != expected) or header "sec-fetch-site" request == "cross-site" then "" else expected.
-setCookie name value seconds origin = ("set-cookie", "{name}={value}; Path=/; Max-Age={seconds}; HttpOnly; SameSite=Strict{(if S.startsWith "https://" origin then "; Secure" else "")}").
+  if expected == "" or (given != "" and given != expected) or (header "sec-fetch-site" request == "cross-site" and not (pageVisit request)) then "" else expected.
+# The session cookie is Lax: a link from another site is a top-level GET and must
+# carry it, or the browser shows the sign-in page to someone who is signed in.
+# Cross-site background requests still go without it, and every POST and the
+# websocket are checked for same origin. The challenge binding stays Strict.
+sameSite name = if name == cookieName then "Lax" else "Strict".
+setCookie name value seconds origin = ("set-cookie", "{name}={value}; Path=/; Max-Age={seconds}; HttpOnly; SameSite={sameSite name}{(if S.startsWith "https://" origin then "; Secure" else "")}").
 secureHeaders = [("cache-control", "no-store"), ("x-content-type-options", "nosniff"), ("referrer-policy", "no-referrer"), ("x-frame-options", "DENY")].
 response status content body extra connection =
   reply = H.response status content body;
@@ -46,21 +51,21 @@ response status content body extra connection =
   next.
 text status body c = response status "text/plain; charset=utf-8" body Nil c.
 json status value hs c = response status "application/json" (J.render value) hs c.
-request limit connection = case HC.line limit 8192 "" connection of
+request limit connection = case H.line limit 8192 "" connection of
     (Err why, _, c) -> (Err why, c)
-  | (Ok line, rest, c) -> case HC.headers limit (8192 - strlen line - 2) 0 Nil rest c of
+  | (Ok line, rest, c) -> case H.headers limit (8192 - strlen line - 2) 0 Nil rest c of
       (Err why, _, c2) -> (Err why, c2)
     | (Ok hs, pending, c2) ->
         unique = L.all (fn key -> L.length (L.filter (fn pair -> case pair of (name, _) -> name == key) hs) <= 1) ["host", "origin", "cookie", "content-length", "transfer-encoding", "content-type", "sec-fetch-site"];
-        size = case H.header "content-length" {headers = hs} of O.None -> Ok 0 | O.Some value -> HC.decimal value;
+        size = case H.header "content-length" {headers = hs} of O.None -> Ok 0 | O.Some value -> H.decimal value;
         result = case S.split " " line of [method, target, "HTTP/1.1"] ->
-            if not unique or not (HC.token method) or H.header "transfer-encoding" {headers = hs} != O.None or not (S.startsWith "/" target) or HC.controls target 0 then Err (T.Invalid "malformed HTTP request")
+            if not unique or not (H.token method) or H.header "transfer-encoding" {headers = hs} != O.None or not (S.startsWith "/" target) or H.controls target 0 then Err (T.Invalid "malformed HTTP request")
             else Ok (method, target)
           | _ -> Err (T.Invalid "malformed request line");
         (case result of Err why -> (Err why, c2) | Ok (method, target) ->
           case size of Err why -> (Err why, c2) | Ok n ->
             if n > 1024 or strlen pending > n then (Err (T.Invalid "invalid request body"), c2) else
-            case HC.exact limit n pending c2 of
+            case H.exact limit n pending c2 of
               (Err why, _, c3) -> (Err why, c3)
             | (Ok body, _, c3) ->
                 at = strIndexOf "?" target;
@@ -87,7 +92,7 @@ post cfg expected req conn = if header "origin" req != expected or header "conte
       (case Auth.call cfg.auth (Auth.Verify expected id (cookie bindingName req) signature) of
         Ok (Auth.SessionReady token) -> json 200 (J.object [("ok", J.Boolean True)]) [setCookie cookieName token (cfg.authLimits.sessionMs / 1000) expected, setCookie bindingName "" 0 expected] conn
       | _ -> json 400 (J.object [("error", J.Text "Sign in failed. Check your key, or request a fresh challenge.")]) [setCookie bindingName "" 0 expected] conn).
-M = use "std/map".
+M = use "std/sortedmap".
 # A refused/timed-out actor call is an outage, not evidence of an expired key
 # login. Only an explicit negative session check may send HTTP 401.
 authResult reply = case reply of Ok (Auth.Authorized yes) -> Ok yes | _ -> Err "Authentication unavailable".
@@ -127,13 +132,17 @@ readProxyHead cfg token expected until pending conn =
   | (Ok (T.ReadWait _), next) -> _ = Clock.sleepMs 10; readProxyHead cfg token expected until pending next
   | (_, next) -> (Err T.EndOfStream, next).
 proxyHeaderMs websocket = if websocket then 3000 else Camera.headerBudgetMs.
-proxy cfg token expected port target cameraGate req client = case DNS.create 1 of
-    Err _ -> text 503 "Native service unavailable\n" client
+# A proxied request that fails says why, on stderr and in the reply, so a camera
+# that will not start is never silent. The websocket path stays quiet on stderr:
+# browsers reconnect it constantly.
+proxyNote req why = if req.path == "/ws" then Unit else _ = Sys.stderr "{Clock.iso (Clock.now Unit)} gateway {req.path}: {why}\n"; Unit.
+proxy cfg token expected port target cameraGate req client = case T.resolverCreate 1 of
+    Err _ -> _ = proxyNote req "no resolver"; text 503 "Native service unavailable: no resolver\n" client
   | Ok pool ->
       limit = budget 3000;
-      opened = Connect.connect limit pool "127.0.0.1" port 16384;
+      opened = T.connect limit pool "127.0.0.1" port 16384;
       result = case opened of
-          Err _ -> text 503 "Native service unavailable\n" client
+          Err _ -> _ = proxyNote req "could not connect to the private service on port {port}"; text 503 "Native service unavailable: its listener did not accept\n" client
         | Ok upstream ->
             websocket = req.path == "/ws";
             hs = if websocket then L.filter (fn pair -> case pair of (key, _) -> L.member key ["upgrade", "connection", "sec-websocket-key", "sec-websocket-version"]) req.headers
@@ -142,10 +151,14 @@ proxy cfg token expected port target cameraGate req client = case DNS.create 1 o
             (sent, u1) = T.writeAll limit head upstream;
             (answer, u2) = case sent of Err (why, _) -> (Err why, u1) | Ok _ -> readProxyHead cfg token expected (now Unit + proxyHeaderMs websocket) "" u1;
             (finalClient, finalUpstream) = case answer of
-              Err _ -> (text 503 "Native service unavailable\n" client, u2)
+              Err _ -> _ = proxyNote req "the private service sent no reply within {proxyHeaderMs websocket} ms";
+                (text 503 "Native service unavailable: no reply within {proxyHeaderMs websocket / 1000} s\n" client, u2)
             | Ok (header, pending) ->
                 good = if websocket then S.startsWith "HTTP/1.1 101 " header else S.startsWith "HTTP/1.1 200 " header;
-                if not good then (text 503 "Native service refused\n" client, u2) else
+                # The private service's own explanation (a short text body) is passed on.
+                said = S.trim (S.left 240 pending);
+                line = O.withDefault "" (L.head (S.split "\r\n" header));
+                if not good then _ = proxyNote req "refused: {line} {said}"; (text 503 (if said == "" then "Native service refused: {line}\n" else "{said}\n") client, u2) else
                 case authorization cfg token expected of
                   Err _ -> (text 503 "Authentication temporarily unavailable; retry shortly\n" client, u2)
                 | Ok False -> (text 401 "Sign in required\n" client, u2)
@@ -155,9 +168,9 @@ proxy cfg token expected port target cameraGate req client = case DNS.create 1 o
                       Sys.loop (c1, u2) (relayStep cfg token expected);
             _ = T.close finalUpstream;
             finalClient;
-      _ = DNS.close pool;
+      _ = T.resolverClose pool;
       result.
-handle cfg raw peer me = case Sock.adopt 16384 (ST.Stream raw) of
+handle cfg raw peer me = case T.adopt 16384 (ST.Stream raw) of
     Err _ -> _ = IO.close raw; _ = send cfg.owner (Finished me); Unit
   | Ok conn ->
       (parsed, c1) = request (budget 2000) conn;
@@ -183,11 +196,11 @@ handle cfg raw peer me = case Sock.adopt 16384 (ST.Stream raw) of
         else if req.path == "/" then
           # The view host is an actor, not an external program. Fetch bounded HTML.
           q = {method = "GET", url = "http://127.0.0.1:{cfg.viewPort}/", headers = Nil, body = ""};
-          (case HC.clientRequest {HC.defaults | bodyBytes = 2097152, timeoutMs = 3000} q of
+          (case H.clientRequest {H.defaults | bodyBytes = 2097152, timeoutMs = 3000} q of
             Err _ -> text 503 "View unavailable\n" c1
-          | Ok r -> gated cfg token expected (response 200 "text/html; charset=utf-8" r.body Nil) c1)
+          | Ok r -> gated cfg token expected (response 200 "text/html; charset=utf-8" r.body [setCookie cookieName token (cfg.authLimits.sessionMs / 1000) expected]) c1)
         else if req.path == "/ws" then proxy local token expected cfg.viewPort req.target "" req c1
-        else (case L.find (fn camera -> req.path == "/camera/{camera.id}.mjpg") cfg.cameras of
+        else (case L.find (fn camera -> req.path == "/camera/{camera.id}.mjpg" or req.path == "/camera/{camera.id}.h264") cfg.cameras of
           O.Some camera -> proxy local token expected camera.port "/stream" camera.gate req c1
         | _ -> text 404 "No such route\n" c1);
       _ = T.close final;

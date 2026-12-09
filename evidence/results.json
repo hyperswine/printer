@@ -3,6 +3,7 @@
   "runner": "Sol",
   "checks": [
     "care policy",
+    "filament ledger",
     "native gateway health",
     "unauthenticated refusal",
     "login page",

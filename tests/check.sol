@@ -15,6 +15,9 @@ runChecks u =
   _ = C.command ["fpr","build","tests/care.fpr","-o","build/care-check"];
   policy = C.command ["./build/care-check"];
   _ = C.check "care policy failed" (Str.contains "printer care policy: passed" policy);
+  _ = C.command ["fpr","build","tests/filament.fpr","-o","build/filament-check"];
+  filament = C.command ["./build/filament-check"];
+  _ = C.check "filament ledger failed" (Str.contains "printer filament ledger: ok" filament);
   scratch = tempDir "printer-test";
   openssl = D.create scratch;
   root = C.need (IO.cwd Unit);
@@ -48,8 +51,9 @@ runChecks u =
   _ = C.check "logged-out session retained access" (W.status revoked == 401);
   _ = C.need (Proc.cancel job);
   _ = C.writeText "evidence/care-checks.log" policy;
+  _ = C.writeText "evidence/filament-checks.log" filament;
   C.report "evidence/results.json" (J.JObj [("passed",J.JBool True),("runner",J.JStr "Sol"),
-    ("checks",J.JArr (List.map J.JStr ["care policy","native gateway health","unauthenticated refusal","login page","Ed25519 challenge/sign/verify",
+    ("checks",J.JArr (List.map J.JStr ["care policy","filament ledger","native gateway health","unauthenticated refusal","login page","Ed25519 challenge/sign/verify",
       "authenticated demo telemetry","challenge replay refusal","logout/revocation","owned cleanup"])),
     ("livePrintersTested",J.JBool False)]).
 >! runChecks Unit.

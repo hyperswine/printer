@@ -1,7 +1,7 @@
 # Printer-specific persistent sessions. The generic Ed25519 challenge policy
 # stays in std/sessionauth; only token digests and absolute expiries reach disk.
 unsafe base.
-Auth = use "std/sessionauth".
+Auth = use "sessionauth".
 A = use "std/actor".
 C = use "std/clock".
 D = use "std/digest".
@@ -9,13 +9,13 @@ E = use "std/encoding".
 F = use "std/file".
 J = use "std/json".
 L = use "std/list".
-M = use "std/map".
+M = use "std/sortedmap".
 O = use "std/option".
 S = use "std/string".
-PT = use "std/printertelemetry".
+PT = use "printertelemetry".
 limits = {Auth.defaults | sessionMs = 2592000000}.
-Stored = {digest : String, origin : String, expiresMs : Int}.
-Running = {policy : Auth.State, entries : List Stored, problem : Bool}.
+Stored = Record {digest : String, origin : String, expiresMs : Int}.
+Running = Record {policy : Auth.State, entries : List Stored, problem : Bool}.
 wall u = C.now Unit * 1000.
 fingerprint keys = D.sha256 (J.render (J.strings (L.sortWith S.compare (L.map (fn key -> E.hex key.public) keys)))).
 hex value = strlen value == 64 and S.toLower value == value and (case E.fromHex value of Ok bytes -> strlen bytes == 32 | _ -> False).
@@ -29,7 +29,7 @@ validRow value =
     L.all (fn i -> charAt r.origin i > 32 and charAt r.origin i < 127) (L.range 0 (strlen r.origin - 1)).
 active cfg at rows = L.filter (fn r -> r.expiresMs > at and r.expiresMs <= at + cfg.sessionMs) rows.
 decode cfg expected at raw =
-  if strlen raw > 1048576 or not (PT.scan raw 0 0 False False) then Err "session store exceeds size/depth bound" else
+  if strlen raw > 1048576 or not (PT.scan raw 0 (strlen raw) 0 False False) then Err "session store exceeds size/depth bound" else
   case J.parse raw of Err _ -> Err "invalid session store JSON" | Ok value ->
     storedKeys = Auth.text "allowlist" value;
     if fields value != ["allowlist", "schema", "sessions"] or integer "schema" value != 1 or not (hex storedKeys) then Err "invalid session store schema" else
