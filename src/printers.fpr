@@ -158,6 +158,9 @@ card v p =
   expanded = List.member id v.session.expanded;
   camera = List.member id v.session.cameras;
   available = boolean "camera_available" p;
+  problem = text "camera_problem" p;
+  failedAt = integer "camera_failed_at" p;
+  recentFailure = problem != "" and v.now - failedAt <= 60;
   connection = link p v;
   progress = integer "progress" p;
   G.key id (El "article" UI.card
@@ -189,6 +192,7 @@ card v p =
           [El "div" UI.cameraHeading [Dyn (if text "camera_mode" p == "snapshot" then "PERIODIC SNAPSHOTS" else "LIVE VIEW"), El "span" [UI.muted] [Dyn (if text "camera_mode" p == "snapshot" then "About every 10 seconds" else "Native camera cadence")]]
           , El "div" (List.append UI.cameraHost [Att "data-camera-id" id, Att "data-camera-mode" (text "camera_mode" p), Att "data-camera-on" (if camera and expanded then "true" else "false"), Att "aria-label" "Camera view from {text "name" p}"]) Nil
           , El "p" (Att "data-camera-status" id :: UI.footnote) [Txt "Camera is off"]
+          , El "p" (Att "role" "status" :: UI.hidden (not recentFailure) :: UI.notice) [Dyn (if recentFailure then "Last camera error: {problem}" else "")]
           , El "p" UI.footnote [Txt "Stream: ", Dyn (text "camera_state" p), Txt " · ", Dyn (reading 1 "camera_hz" p), Txt " Hz · last frame ", Dyn (age v.now (integer "camera_last_frame" p))]
           , El "p" UI.footnote [Txt "Camera sleeps when this tab is hidden. A printer camera may update slowly; telemetry is the source of truth."]]]]).
 palette = {bg = G.Rgb 246 245 240, ink = G.Rgb 38 51 46, dim = G.Rgb 116 128 120,
@@ -228,8 +232,8 @@ main = case Config.load { defaults = Json.object [("port", Json.Integer 6732), (
 # Local rules travel with the view; no global or component stylesheet.
 css v = "".
 cameraScript = Media.programWithReconnect {attribute = "data-camera-mode", value = "snapshot", delayMs = 10000,
-  connected = "Snapshot preview · refreshes about every 10s", failed = "Snapshot unavailable · retrying in 10s"}
-  {delayMs = 1000, maxDelayMs = 10000, failed = "Camera interrupted · reconnecting…"}
+  connected = "Snapshot preview · refreshes about every 10s", failed = "Browser could not load the snapshot · retrying in 10s"}
+  {delayMs = 1000, maxDelayMs = 10000, failed = "Browser lost the camera feed · reconnecting…"}
   {hostAttribute = "data-camera-id", onAttribute = "data-camera-on",
   statusAttribute = "data-camera-status", rootId = "lv-root", linkId = "lv-link",
   routePrefix = "/camera/", routeSuffix = ".mjpg",
