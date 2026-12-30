@@ -2,19 +2,15 @@
 # this private loopback listener additionally requires a runtime capability.
 T = use "std/transport".
 OT = use "std/ownedtransport".
-Sock = use "std/sockettransport".
 ST = use "std/stream".
 TLS = use "std/tls".
-DNS = use "std/resolver".
-C = use "std/connect".
 R = use "std/readiness".
-W = use "std/watchedtransport".
 A = use "std/actor".
-N = use "std/osnet".
-IO = use "std/osio".
-MJ = use "std/mjpeg".
-H = use "std/httpcore".
-HC = use "std/httpclient".
+TA = use "std/typedactor".
+N = use "std/os".
+IO = use "std/os".
+MJ = use "mjpeg".
+H = use "std/http".
 J = use "std/json".
 L = use "std/list".
 S = use "std/string".
@@ -22,24 +18,28 @@ O = use "std/option".
 Clock = use "std/clock".
 F = use "cameraframe".
 Command = Type (Reserve Int | Join Int | Next Int Int | Leave Int | Observe Int String | Captured Int Int String | Fault Int String | SnapshotFailed Int String | Inspect).
-Reply = Type (Accepted | Refused | Waiting | Broken | Picture Int String | Snapshot J.Value).
+Answer = Type (Accepted | Refused | Waiting | Broken | Picture Int String | Snapshot J.Value).
+Request = Type (Asked Me Command (Reply Answer)).
 now u = Sys.timeUs Unit / 1000.
 firstFrameMs = 12000.
 snapshotRequestMs = 18000.
 snapshotFirstFrameMs = 22000.
 # Include the bounded error response and loopback relay scheduling margin.
 headerBudgetMs = snapshotFirstFrameMs + 2000.
-budget ms = case Sock.forMs ms of Ok b -> b | Err _ -> error "camera: invalid duration".
-ask me manager command = A.callWithin 500 me manager command.
-initial = {tickets = Nil, viewers = Nil, source = 0, epoch = 0, seq = 0, frame = "", error = False, last = 0, wall = 0, buckets = Nil, starts = 0, problem = "", failedAt = 0}.
+budget ms = case T.forMs ms of Ok b -> b | Err _ -> error "camera: invalid duration".
+askService self manager command = askAs (TA.me self) manager command.
+askAs me manager command = TA.callWithin 500 me manager (Asked me command).
+initial = {tickets = Nil, viewers = Nil, source = O.None, epoch = 0, seq = 0, frame = "", error = False, last = 0, wall = 0, buckets = Nil, starts = 0, problem = "", failedAt = 0}.
+idle state = case state.source of O.None -> True | O.Some _ -> False.
+fromSource who state = case state.source of O.None -> False | O.Some source -> TA.same source (TA.anyMe who).
 stopSource state =
-  _ = if state.source == 0 then Unit else _ = kill state.source; Unit;
-  {state | source = 0, epoch = state.epoch + 1, frame = "", error = False, last = 0, wall = 0, buckets = Nil}.
+  _ = case state.source of O.None -> Unit | O.Some source -> TA.stopAny source;
+  {state | source = O.None, epoch = state.epoch + 1, frame = "", error = False, last = 0, wall = 0, buckets = Nil}.
 expire state =
   tickets = L.filter (fn pair -> case pair of (_, until) -> until > now Unit) state.tickets;
   viewers = L.filter (fn ticket -> L.any (fn pair -> case pair of (id, _) -> id == ticket) tickets) state.viewers;
   fresh = {state | tickets = tickets, viewers = viewers};
-  if viewers == Nil and (state.source != 0 or state.frame != "" or state.error) then stopSource fresh else fresh.
+  if viewers == Nil and (not (idle state) or state.frame != "" or state.error) then stopSource fresh else fresh.
 renew ticket state = {state | tickets = (ticket, now Unit + 3000) :: L.filter (fn pair -> case pair of (id, _) -> id != ticket) state.tickets}.
 statsWith staleMs state =
   recent = L.filter (fn pair -> case pair of (second, _) -> second > now Unit / 1000 - 30) state.buckets;
@@ -60,23 +60,24 @@ dispatch cfg pool watcher manager from command state = case command of
       # Header (2s), bounded error write (1s) and reply/release fit this lease.
       (Accepted, {state | tickets = (ticket, now Unit + 5000) :: state.tickets})
   | Join ticket -> if not (L.any (fn pair -> case pair of (id, _) -> id == ticket) state.tickets) or L.length state.viewers >= 8 then (Refused, state) else
-      fresh = if state.source == 0 or state.viewers == Nil then stopSource state else state;
+      fresh = if idle state or state.viewers == Nil then stopSource state else state;
       epoch = fresh.epoch;
-      source = if fresh.source != 0 then fresh.source else A.spawnWith (A.Static 16) (cfg.worker pool watcher manager epoch);
-      (Accepted, renew ticket {fresh | viewers = ticket :: fresh.viewers, source = source, starts = fresh.starts + (if fresh.source == 0 then 1 else 0)})
+      starting = idle fresh;
+      source = if not starting then fresh.source else O.Some (TA.any (TA.startWith (A.Static 16) (fn self -> cfg.worker pool watcher manager epoch (TA.me self))));
+      (Accepted, renew ticket {fresh | viewers = ticket :: fresh.viewers, source = source, starts = fresh.starts + (if starting then 1 else 0)})
   | Next ticket seq -> if not (L.member ticket state.viewers) then (Refused, state) else
-      (if state.error and state.source == 0 then Broken else if state.seq > seq and state.frame != "" then Picture state.seq state.frame else Waiting, renew ticket state)
+      (if state.error and idle state then Broken else if state.seq > seq and state.frame != "" then Picture state.seq state.frame else Waiting, renew ticket state)
   | Leave ticket ->
       fresh = {state | viewers = L.filter (fn id -> id != ticket) state.viewers, tickets = L.filter (fn pair -> case pair of (id, _) -> id != ticket) state.tickets};
       (Accepted, if fresh.viewers == Nil then stopSource fresh else fresh)
-  | Observe epoch bytes -> if epoch != state.epoch or from != state.source or state.viewers == Nil then (Refused, state) else (Accepted, observed bytes state)
-  | Captured epoch wall bytes -> if epoch != state.epoch or from != state.source or state.viewers == Nil then (Refused, state) else
+  | Observe epoch bytes -> if epoch != state.epoch or not (fromSource from state) or state.viewers == Nil then (Refused, state) else (Accepted, observed bytes state)
+  | Captured epoch wall bytes -> if epoch != state.epoch or not (fromSource from state) or state.viewers == Nil then (Refused, state) else
       (Accepted, {observed bytes state | wall = wall})
   # Keep the last failure through disconnects and retries so the stats poll
   # sees even immediate failures. Only a fresh frame clears it.
-  | Fault epoch reason -> if epoch != state.epoch or from != state.source then (Refused, state) else
-      (Accepted, {state | error = True, source = 0, frame = "", problem = reason, failedAt = Clock.now Unit})
-  | SnapshotFailed epoch reason -> if epoch != state.epoch or from != state.source then (Refused, state) else
+  | Fault epoch reason -> if epoch != state.epoch or not (fromSource from state) then (Refused, state) else
+      (Accepted, {state | error = True, source = O.None, frame = "", problem = reason, failedAt = Clock.now Unit})
+  | SnapshotFailed epoch reason -> if epoch != state.epoch or not (fromSource from state) then (Refused, state) else
       (Accepted, {state | error = True, frame = "", problem = reason, failedAt = Clock.now Unit})
   | Inspect -> (Snapshot (statsWith cfg.staleMs state), state).
 stats state = statsWith 10000 state.
@@ -85,11 +86,9 @@ managerStep cfg pool watcher me state =
   case receiveNow me of
     Err _ -> _ = Clock.sleepMs 10; (True, fresh)
   | Ok message ->
-      (from, id, borrowed) = message;
-      command = keep borrowed;
-      _ = drop message;
-      (reply, next) = dispatch cfg pool watcher me from command fresh;
-      _ = A.reply (from, id) reply;
+      (from, command, to) = case message of Asked who command reply -> (who, command, reply);
+      (reply, next) = dispatch cfg pool watcher (TA.address me) from command fresh;
+      _ = TA.reply to reply;
       (True, next).
 manager cfg pool watcher me = _ = Sys.loop initial (managerStep cfg pool watcher me); Unit.
 # Publish only fixed messages. Transport details and adapter bodies are private.
@@ -105,7 +104,7 @@ frameProblem why = case why of
   | _ -> "Failed to read the printer camera stream. Check the network connection.".
 worker cfg pool watcher manager epoch me =
   limit = budget 5000;
-  reason = case OT.connectWith (W.wait watcher) limit pool cfg.host cfg.port 16384 of
+  reason = case OT.connectWith (T.watchWait watcher) limit pool cfg.host cfg.port 16384 of
       OT.OpenFailed why -> connectionProblem why
     | OT.Opened tcp -> (case OT.upgrade limit cfg.peer (TLS.CaFile cfg.ca) TLS.TLS12 tcp of
         OT.OpenFailed why -> (case why of
@@ -119,14 +118,14 @@ worker cfg pool watcher manager epoch me =
                 (failure, terminal) = Sys.loop ("", next) (sourceStep manager epoch me cfg.maxFrame);
                 _ = OT.close terminal;
                 failure));
-  _ = ask me manager (Fault epoch reason);
+  _ = askAs me manager (Fault epoch reason);
   Unit.
 sourceStep manager epoch me maximum state =
   (_, conn) = state;
   (result, next) = F.readOwned (budget 10000) maximum conn;
   case result of
     Err why -> (False, (frameProblem why, next))
-  | Ok bytes -> (case ask me manager (Observe epoch bytes) of
+  | Ok bytes -> (case askAs me manager (Observe epoch bytes) of
       Ok Accepted -> (True, ("", next))
     | _ -> (False, ("The camera service could not publish the frame.", next))).
 
@@ -146,11 +145,11 @@ snapshotResult epoch current result = case result of
 snapshotWorker cfg pool watcher manager epoch me =
   _ = Sys.loop Unit (fn u ->
     began = now Unit;
-    options = {HC.defaults | timeoutMs = snapshotRequestMs, bodyBytes = cfg.maxFrame};
+    options = {H.defaults | timeoutMs = snapshotRequestMs, bodyBytes = cfg.maxFrame};
     request = {method = "GET", url = "http://127.0.0.1:{cfg.port}/snapshot/{cfg.id}.jpg",
       headers = [("x-printer-camera-code", cfg.code)], body = ""};
-    result = HC.requestOn (W.wait watcher) (budget snapshotRequestMs) pool options request;
-    _ = ask me manager (snapshotResult epoch (Clock.now Unit) result);
+    result = H.requestOn (T.watchWait watcher) (budget snapshotRequestMs) pool options request;
+    _ = askAs me manager (snapshotResult epoch (Clock.now Unit) result);
     remaining = cfg.intervalMs - (now Unit - began);
     # The adapter coalesces frames for two seconds. A slow capture must not
     # immediately poll that cache and publish the same capture as a new frame.
@@ -175,7 +174,7 @@ viewerStep waitMs me manager ticket maximum state =
   (conn, seq, begun, until) = state;
   (alive, checked) = connected conn;
   if not alive or now Unit >= until then (False, (checked, seq, begun, until)) else
-  case ask me manager (Next ticket seq) of
+  case askService me manager (Next ticket seq) of
     Ok (Picture id bytes) ->
       limit = budget 1500;
       (header, started) = if begun then (Ok Unit, checked) else ownedParts limit [MJ.head] checked;
@@ -185,23 +184,23 @@ viewerStep waitMs me manager ticket maximum state =
   | _ -> (False, (checked, seq, begun, until)).
 handle cfg manager ticket raw me =
   case OT.adopt 16384 (ST.Stream raw) of
-    OT.OpenFailed _ -> _ = IO.close raw; _ = ask me manager (Leave ticket); Unit
+    OT.OpenFailed _ -> _ = IO.close raw; _ = askService me manager (Leave ticket); Unit
   | OT.Opened conn ->
       (header, next) = ownedHead (budget 2000) 8192 conn;
       final = case header of
           Err _ -> respond 400 "Invalid request\n" next
         | Ok (head, extra) -> (case request cfg.gate head extra of
             Err status -> respond status "Camera request refused\n" next
-          | Ok "/stats" -> (case ask me manager Inspect of
+          | Ok "/stats" -> (case askService me manager Inspect of
               Ok (Snapshot value) -> respondStats value next
             | _ -> respond 503 "Camera unavailable\n" next)
-          | Ok _ -> (case ask me manager (Join ticket) of
+          | Ok _ -> (case askService me manager (Join ticket) of
               Ok Accepted ->
                 (last, _, begun, _) = Sys.loop (next, 0, False, now Unit + cfg.firstFrameMs) (viewerStep cfg.waitMs me manager ticket cfg.maxFrame);
                 if begun then last else respond 503 "Camera unavailable\n" last
             | _ -> respond 503 "Camera busy\n" next));
       _ = OT.close final;
-      _ = ask me manager (Leave ticket);
+      _ = askService me manager (Leave ticket);
       Unit.
 acceptStep cfg manager listener me count = case IO.ready listener of
     False -> _ = Clock.sleepMs 1; (True, count)
@@ -209,27 +208,27 @@ acceptStep cfg manager listener me count = case IO.ready listener of
       Err _ -> _ = Clock.sleepMs 5; (True, count)
     | Ok (fd, _) ->
         ticket = Sys.nextId Unit;
-        _ = (case ask me manager (Reserve ticket) of
-          Ok Accepted -> _ = A.spawnWith (A.Static 16) (handle cfg manager ticket fd); Unit
+        _ = (case askService me manager (Reserve ticket) of
+          Ok Accepted -> _ = TA.startWith (A.Static 16) (handle cfg manager ticket fd); Unit
         | _ -> _ = IO.close fd; Unit);
         (True, count + 1)).
 start cfg = startUsing {gate = cfg.gate, maxFrame = cfg.maxFrame, worker = worker cfg, staleMs = 10000, waitMs = 12000, firstFrameMs = firstFrameMs}.
 startSnapshot cfg = startUsing {gate = cfg.gate, maxFrame = cfg.maxFrame, worker = snapshotWorker cfg,
   staleMs = cfg.intervalMs + snapshotRequestMs, waitMs = cfg.intervalMs + snapshotFirstFrameMs, firstFrameMs = snapshotFirstFrameMs}.
 startUsing cfg =
-  pool = case DNS.create 1 of Ok p -> p | Err _ -> error "camera: resolver unavailable";
+  pool = case T.resolverCreate 1 of Ok p -> p | Err _ -> error "camera: resolver unavailable";
   watcher = R.start Unit;
-  service = A.spawnWith (A.Static 64) (manager cfg pool watcher);
+  service = TA.startWith (A.Static 64) (manager cfg pool watcher);
   listener = case N.listen "127.0.0.1" 0 of Ok fd -> fd | Err _ -> error "camera: listener unavailable";
   port = case N.localPort listener of Ok p -> p | Err _ -> 0;
-  acceptor = A.spawnWith (A.Static 16) (fn me -> _ = Sys.loop 0 (acceptStep cfg service listener me); Unit);
+  acceptor = TA.startWith (A.Static 16) (fn me -> _ = Sys.loop 0 (acceptStep cfg service listener me); Unit);
   {port = port, manager = service, acceptor = acceptor}.
 run cfg =
   service = start cfg;
   _ = print "camera-ready {service.port}";
-  _ = receive (myself 0);
+  _ = TA.withMailbox (fn self -> receive self);
   Unit.
 
 ownedParts budget pieces owner = OT.Connection raw = owner; (r, next) = MJ.parts budget pieces raw; (r, OT.Connection next).
-ownedWrite budget limit bytes owner = OT.Connection raw = owner; (r, next) = MJ.write budget limit bytes raw; (r, OT.Connection next).
+ownedWrite budget limit bytes owner = OT.Connection raw = owner; (r, next) = MJ.writeFrame budget limit bytes raw; (r, OT.Connection next).
 ownedHead budget limit owner = OT.Connection raw = owner; (r, next) = MJ.readHead budget limit raw; (r, OT.Connection next).

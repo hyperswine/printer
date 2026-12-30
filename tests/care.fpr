@@ -54,7 +54,7 @@ main =
   _ = check "first save publishes without a backup" (F.exists path and not (F.exists "{path}.bak") and not (F.exists "{path}.tmp"));
   s11 = need (Care.apply 200009 ["a1"] "issue" "a1" "" 0 raw opened);
   _ = need (Care.save path s11);
-  _ = check "second save publishes and keeps the prior snapshot" (Care.read path == Ok s11 and Care.read "{path}.bak" == Ok opened);
+  _ = check "second save publishes and keeps the prior snapshot" (Care.readLog path == Ok s11 and Care.readLog "{path}.bak" == Ok opened);
   _ = check "no staging files left behind" (not (F.exists "{path}.tmp") and not (F.exists "{path}.bak.tmp"));
-  _ = check "stale revision is not saved" (refused (Care.save path s11) and Care.read path == Ok s11);
+  _ = check "stale revision is not saved" (refused (Care.save path s11) and Care.readLog path == Ok s11);
   print "printer care policy: passed".

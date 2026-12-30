@@ -1,32 +1,38 @@
 # Human observations are separate from telemetry. One actor owns the log.
 # Acknowledged writes replace a whole, validated snapshot atomically; the prior
 # snapshot remains beside it as .bak. No fsync/power-loss guarantee is implied.
-unsafe base.
 J = use "std/json".
 L = use "std/list".
 S = use "std/string".
 O = use "std/option".
 F = use "std/file".
 A = use "std/actor".
+TA = use "std/typedactor".
 C = use "std/clock".
-PT = use "std/printertelemetry".
-M = use "std/map".
-CareTask = {id : String, printer : String, title : String, days : Int, created : Int, done : Int, due : Int, snooze : Int, guide : String, advice : String}.
-CareIssue = {id : String, printer : String, category : String, note : String, file : String, profile : String, created : Int, resolved : Bool}.
-CareAttempt = {id : String, printer : String, file : String, profile : String, outcome : String, note : String, created : Int}.
-CareEntry = {id : String, printer : String, kind : String, target : String, note : String, created : Int}.
-CareState = {schema : Int, rev : Int, next : Int, tasks : List CareTask, issues : List CareIssue, attempts : List CareAttempt, history : List CareEntry}.
-CareBox = {states : List CareState}.
+PT = use "printertelemetry".
+M = use "std/sortedmap".
+CareTask = Record {id : String, printer : String, title : String, days : Int, created : Int, done : Int, due : Int, snooze : Int, guide : String, advice : String}.
+CareIssue = Record {id : String, printer : String, category : String, note : String, file : String, profile : String, created : Int, resolved : Bool}.
+CareAttempt = Record {id : String, printer : String, file : String, profile : String, outcome : String, note : String, created : Int}.
+CareEntry = Record {id : String, printer : String, kind : String, target : String, note : String, created : Int}.
+CareState = Record {schema : Int, rev : Int, next : Int, tasks : List CareTask, issues : List CareIssue, attempts : List CareAttempt, history : List CareEntry}.
+CareBox = Record {states : List CareState}.
 stateCodec = @CareBox.states.
 CareRequest = Type (Read | Change String String String Int String).
-CareReply = {state : CareState, problem : String, notice : String, saved : Bool}.
+CareAsked = Type (Asked CareRequest (Reply CareReply)).
+CareReply = Record {state : CareState, problem : String, notice : String, saved : Bool}.
 empty = {schema = 1, rev = 0, next = 1, tasks = Nil, issues = Nil, attempts = Nil, history = Nil}.
 text key value = O.withDefault "" (O.andThen J.asString (J.field key value)).
-clean limit value = strlen value <= limit and not (S.contains (chr 0) value).
-plain limit value = strlen (S.trim value) > 0 and clean limit value.
-days value = strlen value >= 1 and strlen value <= 4 and L.all (fn i -> charAt value i >= 48 and charAt value i <= 57) (L.range 0 (strlen value - 1)) and parseInt value >= 1 and parseInt value <= 3650.
+MaxLen = Refine (n : Int | n > 0).
+IntervalDays = Refine (d : Int | d >= 1 and d <= 3650).
+clean : MaxLen -> String -> Bool .
+clean limit value = String.len value <= limit and not (S.contains (String.fromCode 0) value).
+plain : MaxLen -> String -> Bool .
+plain limit value = String.len (S.trim value) > 0 and clean limit value.
+days value = String.len value >= 1 and String.len value <= 4 and L.all (fn i -> String.at value i >= 48 and String.at value i <= 57) (L.range 0 (String.len value - 1)) and parseInt value >= 1 and parseInt value <= 3650.
 family model = if model == "A1" or S.startsWith "A1 +" model then "A1" else model.
 guide model = if family model == "A1" then "https://wiki.bambulab.com/en/a1/maintenance/basic-maintenance" else if model == "P1S" then "https://wiki.bambulab.com/en/p1/maintenance/p1p-maintenance" else "".
+task : String -> String -> String -> IntervalDays -> Int -> String -> String -> CareTask .
 task id printer title days now url advice = {id = id, printer = printer, title = title, days = days, created = now, done = 0, due = now + days * 86400, snooze = 0, guide = url, advice = advice}.
 defaults now printers = L.concatMap (fn p ->
   id = text "id" p; model = family (text "model" p); url = guide model;
@@ -45,8 +51,8 @@ unique xs = L.length (L.unique xs) == L.length xs.
 ordered next rows =
   result = L.fold (fn acc row ->
     id = row.id;
-    number = parseInt id;
-    numeric = strlen id > 0 and strlen id <= 8 and L.all (fn i -> charAt id i >= 48 and charAt id i <= 57) (L.range 0 (strlen id - 1));
+    numeric = String.len id > 0 and String.len id <= 8 and L.all (fn i -> String.at id i >= 48 and String.at id i <= 57) (L.range 0 (String.len id - 1));
+    number = if numeric then parseInt id else 0;
     {ok = acc.ok and numeric and number > 0 and number < acc.previous, previous = number}) {ok = True, previous = next} rows;
   result.ok.
 valid state = state.schema == 1 and state.rev == L.length state.history and state.next == state.rev + 1 and
@@ -60,18 +66,18 @@ valid state = state.schema == 1 and state.rev == L.length state.history and stat
 value state = case stateCodec.enc [state] of WList (v :: Nil) -> J.fromWire v | _ -> J.Null.
 encoded state = J.render (value state).
 decode raw = case J.parse raw of Err why -> Err why | Ok v -> case stateCodec.dec (WList [J.toWire v]) of Ok (state :: Nil) -> Ok state | _ -> Err "Invalid log record.".
-read path = case F.info path of
+readLog path = case F.info path of
     Err _ -> Err "Maintenance log is unreadable. Preserve it and restore a checked backup before enabling writes."
   | Ok info -> if info.size > 8388608 then Err "Maintenance log exceeds its size limit; preserve and archive it before continuing." else
       case F.readText path of Err _ -> Err "Could not read maintenance log." | Ok raw ->
-        if not (PT.scan raw 0 0 False False) then Err "Maintenance log has invalid nesting; writes are disabled." else
+        if not (PT.scan raw 0 (String.len raw) 0 False False) then Err "Maintenance log has invalid nesting; writes are disabled." else
         case decode raw of
           Ok state -> if valid state then Ok state else Err "Maintenance log failed validation; writes are disabled."
         | Err _ -> Err "Maintenance log has an unsupported or damaged format; writes are disabled.".
 save path state =
-  previous = if F.exists path then case read path of Ok old -> if old.rev + 1 == state.rev then Ok Unit else Err "The on-disk log changed. Restart and review it before saving." | Err why -> Err why
+  previous = if F.exists path then case readLog path of Ok old -> if old.rev + 1 == state.rev then Ok Unit else Err "The on-disk log changed. Restart and review it before saving." | Err why -> Err why
     else if state.rev == 0 and not (F.exists "{path}.bak") then Ok Unit else Err "The maintenance log disappeared. Restore it before saving.";
-  case previous of Err why -> Err why | Ok _ -> write path state.
+  case previous of Err why -> Err why | Ok _ -> writeLog path state.
 # A save is a staged transaction: begin writes {path}.tmp, stage moves the
 # current log to .bak, publish renames the new snapshot into place. The tokens
 # are linear, so once begin succeeds every path must publish or abort; a
@@ -99,16 +105,16 @@ publish staged = Staged path = staged;
   case F.rename "{path}.tmp" path of
     Err _ -> _ = scrap path; Err "Could not replace maintenance log. Your draft has been kept."
   | Ok _ -> Ok Unit.
-write path state =
+writeLog path state =
   raw = encoded state;
   if not (valid state) then Err "The log update failed validation. Your draft has been kept." else
-  if strlen raw > 8388608 then Err "Log is full. Export and archive it before adding more entries." else
+  if String.len raw > 8388608 then Err "Log is full. Export and archive it before adding more entries." else
   case begin path raw of
       NotBegun why -> Err why
     | Begun staging -> case stage staging of
         Blocked held why -> abort held why
       | Ready staged -> publish staged.
-open path now printers = if F.exists path then read path else if F.exists "{path}.bak" then Err "Maintenance log is missing but a backup exists. Restore it before enabling writes." else
+open path now printers = if F.exists path then readLog path else if F.exists "{path}.bak" then Err "Maintenance log is missing but a backup exists. Restore it before enabling writes." else
   state = initial now printers;
   case save path state of Ok _ -> Ok state | Err why -> Err why.
 dueAt t = if t.snooze > t.due then t.snooze else t.due.
@@ -118,7 +124,7 @@ watchlist state =
     key = J.render (J.strings [a.printer,a.file,a.profile]);
     if M.member key acc.seen then acc else {seen = M.insert key True acc.seen, rows = (if a.outcome == "Passed" then acc.rows else a :: acc.rows)}) {seen = M.empty S.compare, rows = Nil} state.attempts;
   L.reverse result.rows.
-payload raw = if strlen raw > 8192 or not (PT.scan raw 0 0 False False) then Err "Entry is too large or malformed." else
+payload raw = if String.len raw > 8192 or not (PT.scan raw 0 (String.len raw) 0 False False) then Err "Entry is too large or malformed." else
   case J.parse raw of Ok (J.Object fields) -> Ok (J.Object fields) | _ -> Err "Entry is malformed. Your draft has been kept.".
 record now printer kind target note state =
   event = {id = str state.next, printer = printer, kind = kind, target = target, note = note, created = now};
@@ -132,16 +138,17 @@ apply now printers action printer target revision raw state =
   file = S.trim (text "file" p); profile = S.trim (text "profile" p);
   if not (clean 2048 note) or not (clean 240 file) or not (clean 320 profile) then Err "Note, file name or settings exceed their limits." else
   if action == "task" then
-    if not (plain 120 title) or not (days interval) then Err "Enter a task name and an interval of 1–3650 whole days." else
+    d = parseInt interval;
+    if not (plain 120 title) or not (days interval) or d < 1 or d > 3650 then Err "Enter a task name and an interval of 1–3650 whole days." else
     if target == "" then
       if L.length state.tasks >= 256 then Err "Task limit reached." else
-      t = task "custom-{state.next}" printer title (parseInt interval) now "" "Custom workshop schedule.";
+      t = task "custom-{state.next}" printer title d now "" "Custom workshop schedule.";
       Ok (record now printer "Schedule added" t.title note {state | tasks = t :: state.tasks})
     else case L.find (fn t -> t.id == target and t.printer == printer) state.tasks of
       O.None -> Err "Task no longer exists."
     | O.Some t ->
       # An interval change is not a completion and never clears a snooze.
-      changed = {t | title = title, days = parseInt interval, due = (if t.done > 0 then t.done else t.created) + parseInt interval * 86400};
+      changed = {t | title = title, days = d, due = (if t.done > 0 then t.done else t.created) + d * 86400};
       Ok (record now printer "Schedule changed" title note {state | tasks = L.map (fn old -> if old.id == target then changed else old) state.tasks})
   else if action == "done" or action == "snooze" then
     case L.find (fn t -> t.id == target and t.printer == printer) state.tasks of
@@ -173,12 +180,9 @@ start path printers =
   loaded = open path now printers;
   state = case loaded of Ok value -> value | Err _ -> initial now printers;
   problem = case loaded of Ok _ -> "" | Err why -> why;
-  A.spawnWith (A.Static 16) (fn me ->
+  TA.startWith (A.Static 16) (fn me ->
     _ = Sys.loop {state = state, problem = problem} (fn current ->
-      message = receive me;
-      (sender, requestId, borrowed) = message;
-      request = keep borrowed;
-      _ = drop message;
+      (request, to) = case receive me of Asked request reply -> (request, reply);
       (next, reply) = case request of
         Read -> (current, {state = current.state, problem = current.problem, notice = "", saved = False})
       | Change action printer target revision raw ->
@@ -186,8 +190,8 @@ start path printers =
           (case result of Err why -> (current, {state = current.state, problem = current.problem, notice = why, saved = False}) | Ok state ->
             case save path state of Err why -> (current, {state = current.state, problem = current.problem, notice = why, saved = False}) | Ok _ ->
               ({current | state = state}, {state = state, problem = "", notice = "Saved to the workshop log · entry #{state.rev}.", saved = True}));
-      _ = A.reply (sender, requestId) reply;
+      _ = TA.reply to reply;
       (True, next)); Unit).
 unavailable = {state = empty, problem = "Maintenance log service is unavailable. Logging is disabled; printer telemetry can continue.", notice = "Could not confirm the save. Review history before retrying.", saved = False}.
-get actor = case A.callWithin 2000 (myself 0) actor Read of Ok reply -> reply | Err _ -> unavailable.
-change actor action printer target revision raw = case A.callWithin 5000 (myself 0) actor (Change action printer target revision raw) of Ok reply -> reply | Err _ -> unavailable.
+get actor = case TA.callWithin 2000 (TA.current Unit) actor (Asked Read) of Ok reply -> reply | Err _ -> unavailable.
+change actor action printer target revision raw = case TA.callWithin 5000 (TA.current Unit) actor (Asked (Change action printer target revision raw)) of Ok reply -> reply | Err _ -> unavailable.

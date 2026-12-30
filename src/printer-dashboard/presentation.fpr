@@ -10,10 +10,19 @@ green = G.Rgb 38 108 81.
 u = G.utilities.
 base = u [G.BoxSizing G.BorderBox, G.Margin (p 0)].
 element tag attrs kids = G.El tag (base :: attrs) kids.
+FontPx = Refine (n : Int | n >= 1).
+GridCols = Refine (n : Int | n >= 1).
+Percent = Refine (n : Int | n >= 0 and n <= 100).
+clampPercent : Int -> Percent .
+clampPercent n | n < 0 = 0.
+clampPercent n | n > 100 = 100.
+clampPercent n = n.
+text : FontPx -> _ .
 text size = u [G.FontSize (p size)].
 muted = u [G.Foreground dim].
 flex = u [G.Display G.Flex, G.AlignItems G.AlignCenter].
 between = u [G.JustifyContent G.SpaceBetween].
+grid : GridCols -> _ .
 grid n = u [G.Display G.Grid, G.GridColumns n].
 border = u [G.BorderWidth (p 1), G.BorderStyle G.SolidBorder, G.BorderColour line].
 divider = u [G.BorderTop (p 1) line, G.MarginTop (p 23), G.PaddingTop (p 18)].
@@ -45,7 +54,8 @@ jobLine = [flex, between, text 12, u [G.Gap (p 10), G.MarginTop (p 27)]].
 jobState = [u [G.TextCase G.UpperCase, G.LetterSpacing (p 1), G.Foreground green]].
 jobName = [text 14, u [G.MarginTop (p 8), G.MarginBottom (p 19), G.Overflow G.OverflowHidden, G.TextOverflow G.Ellipsis, G.WhiteSpace G.NoWrapSpace]].
 progress = [u [G.Display G.Block, G.Width (G.Pct 100), G.Height (p 5), G.Radius (p 10), G.Overflow G.OverflowHidden, G.Background (G.Rgb 233 238 230)]].
-progressFill n = [u [G.Height (G.Pct 100), G.Width (G.Pct (if n < 0 then 0 else if n > 100 then 100 else n)),
+progressFill : Percent -> _ .
+progressFill n = [u [G.Height (G.Pct 100), G.Width (G.Pct n),
   G.Background (G.Rgb 114 155 121), G.Radius (p 10)]].
 progressLabel = [flex, between, text 11, u [G.MarginTop (p 8), G.Numerals G.TabularNumerals]].
 metrics = [grid 3, u [G.Gap (p 12), G.MarginTop (p 26), G.MarginBottom (p 22)]].

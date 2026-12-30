@@ -1,18 +1,23 @@
 unsafe base.
 Camera = use "../src/printer-dashboard/cameraservice".
+TA = use "std/typedactor".
+O = use "std/option".
 T = use "std/transport".
 P = use "std/program".
 S = use "std/string".
 check label yes = if yes then Unit else P.fail 1 "FAIL: {label}".
-jpeg = chr 255 + chr 216 + chr 255 + chr 217.
+jpeg = String.fromCode 255 + String.fromCode 216 + String.fromCode 255 + String.fromCode 217.
 snapshot status body captured =
   Camera.snapshotResult 1 100 (Ok {status = status, body = body, headers = [("x-camera-captured-at", captured)]}).
 failure command = case command of Camera.SnapshotFailed _ reason -> reason | _ -> error "expected snapshot failure".
 # Exercise the shared manager without starting a physical camera.
-dispatch command state =
+dispatch manager from command state =
   cfg = {staleMs = 10000, worker = (fn pool watcher manager epoch me -> Unit)};
-  Camera.dispatch cfg Unit Unit 1 2 command state.
-main =
+  Camera.dispatch cfg Unit Unit manager from command state.
+main = TA.withMailbox (fn self ->
+  me = TA.me self;
+  manager = TA.address self;
+  src = O.Some (TA.anyMe me);
   _ = check "connect timeout" (S.contains "Timed out" (Camera.connectionProblem T.TimedOut));
   _ = check "frame timeout" (S.contains "10 seconds" (Camera.frameProblem T.TimedOut));
   _ = check "closed stream" (S.contains "closed" (Camera.frameProblem T.EndOfStream));
@@ -24,18 +29,18 @@ main =
   _ = check "missing timestamp" (S.contains "timestamp" (failure (snapshot 200 jpeg "")));
   _ = check "old frame" (S.contains "old" (failure (snapshot 200 jpeg "89")));
   _ = check "fresh frame" (case snapshot 200 jpeg "99" of Camera.Captured 1 99 bytes -> bytes == jpeg | _ -> False);
-  live = {Camera.initial | source = 2, epoch = 1, viewers = [3], frame = jpeg, seq = 1};
-  (_, failed) = dispatch (snapshot 502 "" "") live;
-  (reply, waiting) = dispatch (Camera.Next 3 0) failed;
-  _ = check "retry without serving old bytes" (reply == Camera.Waiting and waiting.source == 2 and waiting.frame == "" and waiting.error);
-  (_, fresh) = dispatch (snapshot 200 jpeg "99") waiting;
+  live = {Camera.initial | source = src, epoch = 1, viewers = [3], frame = jpeg, seq = 1};
+  (_, failed) = dispatch manager me (snapshot 502 "" "") live;
+  (reply, waiting) = dispatch manager me (Camera.Next 3 0) failed;
+  _ = check "retry without serving old bytes" (reply == Camera.Waiting and not (Camera.idle waiting) and waiting.frame == "" and waiting.error);
+  (_, fresh) = dispatch manager me (snapshot 200 jpeg "99") waiting;
   _ = check "snapshot recovery" (fresh.problem == "" and fresh.frame == jpeg and not fresh.error);
-  (_, broken) = dispatch (Camera.Fault 1 "offline") fresh;
-  (ended, _) = dispatch (Camera.Next 3 1) broken;
+  (_, broken) = dispatch manager me (Camera.Fault 1 "offline") fresh;
+  (ended, _) = dispatch manager me (Camera.Next 3 1) broken;
   _ = check "live failure ends stream" (ended == Camera.Broken);
   failedLive = {broken | failedAt = 99};
   idle = Camera.stopSource failedLive;
   _ = check "failure survives disconnect" (idle.problem == "offline" and idle.failedAt == 99);
   recovered = Camera.observed jpeg failed;
   _ = check "clear after recovery" (recovered.problem == "" and recovered.failedAt == 0 and not recovered.error);
-  print "camera diagnostics: passed".
+  print "camera diagnostics: passed").

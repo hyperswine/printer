@@ -1,0 +1,16 @@
+# fpr.toml -- Print room: native Bambu Lab printer dashboard and gateway
+manifest = 1
+
+[project]
+name = "printer"
+version = "0.1.0"
+kind = "service"
+entry = "src/printer-host.fpr"
+
+[toolchain]
+fpr = "0.24.0"
+
+[target]
+name = "host"
+
+[dependencies]
