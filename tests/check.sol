@@ -17,6 +17,8 @@ runChecks u =
   C.check "care policy failed" (String.contains "printer care policy: passed" policy);
   _ = C.command ["fpr","build","tests/camera.fpr","-o","build/camera-check"];
   C.check "camera diagnostics failed" (String.contains "camera diagnostics: passed" (C.command ["./build/camera-check"]));
+  _ = C.command ["fpr","build","tests/registry.fpr","-o","build/registry-check"];
+  C.check "registry replies failed" (String.contains "registry typed replies: passed" (C.command ["./build/registry-check"]));
   scratch = tempDir "printer-test";
   openssl = D.create scratch;
   root = C.need (IO.cwd Unit);

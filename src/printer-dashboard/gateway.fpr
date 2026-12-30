@@ -176,8 +176,9 @@ handle cfg port owner raw peer me = case T.adopt 16384 (ST.Stream raw) of
         | Ok True -> if req.path == "/auth/session" then json 200 (J.object [("ok", J.Boolean True)]) Nil c1
         else if req.path == "/auth/session.js" then response 200 "text/javascript; charset=utf-8" cfg.sessionScript Nil c1
         else if req.path == "/api/status" then
-          value = cfg.snapshot Unit;
-          if J.field "schema" value == O.Some (J.Integer 1) then json 200 value Nil c1 else text 503 "Native register unavailable\n" c1
+          (case cfg.snapshot Unit of
+              Ok value when J.field "schema" value == O.Some (J.Integer 1) -> json 200 value Nil c1
+            | _ -> text 503 "Native register unavailable\n" c1)
         else if req.path == "/" then
           # The view host is an actor, not an external program. Fetch bounded HTML.
           q = {method = "GET", url = "http://127.0.0.1:{cfg.viewPort}/", headers = Nil, body = ""};

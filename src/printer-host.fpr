@@ -110,10 +110,11 @@ cameraStats registry id manager me = _ = Sys.loop Unit (fn u ->
   _ = Clock.sleepMs 500;
   (True, Unit)); Unit.
 model registry care =
-  value = Registry.get registry;
+  reply = Registry.get registry;
+  value = case reply of Ok v -> v | Err _ -> J.object Nil;
   m = View.seed Unit;
   notes = Care.get care;
-  {m | printers = View.values "printers" value, auth = View.values "auth" value, generated = View.integer "generated_at" value, demo = View.boolean "demo" value, issue = "", care = notes.state, careProblem = notes.problem}.
+  {m | printers = View.values "printers" value, auth = View.values "auth" value, generated = View.integer "generated_at" value, demo = View.boolean "demo" value, issue = (case reply of Ok _ -> "" | Err _ -> "Native register unavailable."), care = notes.state, careProblem = notes.problem}.
 # `update` is pure: the registry snapshot, the maintenance log and the clock
 # are read by a Live.Run command on each Tick, and a care change (which saves
 # the log file) is a Live.Run command too; each answers a message (sid 0).
@@ -134,7 +135,7 @@ update registry care event m = case event of
   | _ -> View.updatePure event m.
 # the work of a Tick, in its own actor: blocking calls are fine here
 refresh registry care =
-  raw = J.render (Registry.get registry);
+  raw = case Registry.get registry of Ok value -> J.render value | Err _ -> "";
   notes = Care.get care;
   View.HostRefreshed raw notes (Clock.monotonic Unit) (Clock.now Unit).
 withCare notes m =
@@ -148,6 +149,11 @@ withSnapshot raw m = case J.parse raw of
       else if View.validSnapshot value then m
       else {m | issue = "Native register unavailable; retaining last values."}
   | Err _ -> {m | issue = "Native register unavailable; retaining last values."}.
+statusSnapshot registry care = case Registry.get registry of
+    Err why -> Err why
+  | Ok value ->
+      notes = Care.get care;
+      Ok (Registry.merge value (J.object [("maintenance", Care.value notes.state), ("maintenance_problem", J.Text notes.problem)])).
 exportAssets path =
   _ = need (F.writeText "{path}/printer_login.js" ("// Generated from FP-RISC printer-dashboard/loginprogram.\n" + LoginProgram.src Unit));
   _ = need (F.writeText "{path}/printer_session.js" ("// Generated from FP-RISC printer-dashboard/sessionprogram.\n" + SessionProgram.src Unit));
@@ -171,7 +177,7 @@ run v =
   cameras = L.filterMap (fn row ->
     code = O.withDefault (P.envOr "" row.codeEnv) ((L.find (fn pair -> case pair of (name, _) -> name == row.codeEnv) codes |> O.map (fn pair -> case pair of (_, code) -> code)));
     _ = if not demo and (String.len code < 1 or String.len code > 32) then P.fail 2 "printer host: runtime credential unavailable" else Unit;
-    _ = if demo then Registry.put registry (Registry.Telemetry row.id (J.object [("connection", J.Text "ONLINE"), ("state", J.Text "IDLE"), ("progress", J.Integer 0)])) else _ = TA.startWith (A.Static 16) (telemetry registry row code); Unit;
+    _ = if demo then (_ = Registry.put registry (Registry.Telemetry row.id (J.object [("connection", J.Text "ONLINE"), ("state", J.Text "IDLE"), ("progress", J.Integer 0)])); Unit) else _ = TA.startWith (A.Static 16) (telemetry registry row code); Unit;
     if not row.camera then O.None else
     gate = need (Auth.random Unit);
     camera = if row.snapshot then Camera.startSnapshot {id = row.id, port = row.snapshotPort, code = code, gate = gate, intervalMs = 10000, maxFrame = 4194304}
@@ -190,4 +196,4 @@ run v =
     case TA.takeFrom self view of Ok port -> port | Err _ -> P.fail 2 "printer host: view unavailable");
   Gateway.run {address = text "address" v, port = integer 6730 "port" v, origin = text "origin" v, auth = auth, authLimits = authLimits,
     loginHtml = Login.html Unit, loginScript = LoginProgram.src Unit, sessionScript = SessionProgram.src Unit,
-    viewPort = viewPort, cameras = cameras, snapshot = (fn u -> notes = Care.get care; Registry.merge (Registry.get registry) (J.object [("maintenance",Care.value notes.state),("maintenance_problem",J.Text notes.problem)])), peer = ""}.
+    viewPort = viewPort, cameras = cameras, snapshot = (fn u -> statusSnapshot registry care), peer = ""}.

@@ -1,0 +1,18 @@
+unsafe base.
+R = use "../src/printer-dashboard/registry".
+TA = use "std/typedactor".
+J = use "std/json".
+O = use "std/option".
+P = use "std/program".
+
+main = TA.withMailbox (fn self ->
+  service = R.start [{id = "p", metadata = J.object [("id", J.Text "p")]}] True (J.Sequence Nil);
+  case (R.put service (R.Telemetry "p" (J.object [("temp", J.Integer 42)])),
+        R.put service (R.Camera "p" (J.object [("ready", J.Boolean True)]))) of
+    (Ok Unit, Ok Unit) -> (case R.get service of
+      Ok snap -> (case O.andThen J.asList (J.field "printers" snap) of
+        O.Some (row :: Nil) -> if J.intField "temp" row == O.Some 42 and J.boolField "ready" row == O.Some True
+          then (_ = TA.stop service; case R.get service of Err _ -> print "registry typed replies: passed" | Ok _ -> P.fail 1 "Stopped registry returned a snapshot.") else P.fail 1 "Registry lost an acknowledged update."
+        | _ -> P.fail 1 "Registry snapshot missing printer.")
+      | Err why -> P.fail 1 why)
+    | _ -> P.fail 1 "Registry update failed.").
