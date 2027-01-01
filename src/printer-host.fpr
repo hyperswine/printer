@@ -1,5 +1,5 @@
 # Native printer application. X1C snapshots optionally use a loopback decoder.
-unsafe base.
+unsafe extbase.
 Gateway = use "printer-dashboard/gateway".
 Auth = use "printer-dashboard/sessionauth".
 AuthService = use "printer-dashboard/authservice".

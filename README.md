@@ -4,14 +4,14 @@ The native Printer Host, telemetry collector, dashboard, authentication, shared 
 
 ## Install and run
 
-Tested with Homebrew FP-RISC 0.12.0 on macOS ARM64.
+Declarative `fpr.toml` project tested with FP-RISC 0.24.0 on macOS ARM64.
 
 ```sh
-brew install hyperswine/tap/fprisc openssl@3
 git clone https://github.com/hyperswine/printer.git
 cd printer
-sol project.sol build
-sol project.sol demo
+fpr check
+fpr sol project.sol build
+fpr sol project.sol demo
 ```
 
 Open http://127.0.0.1:6730/ and select the generated `data/demo-key.pem` in the login page. Demo mode uses a synthetic printer and does not connect to physical printers. The demo identity and persistent app state remain in ignored `data/`.
@@ -19,7 +19,7 @@ Open http://127.0.0.1:6730/ and select the generated `data/demo-key.pem` in the 
 For a real deployment, supply your own public Ed25519 allowlist and printer configuration:
 
 ```sh
-sol project.sol run --auth=/private/path/auth.json --config=/private/path/printers.json \
+fpr sol project.sol run --auth=/private/path/auth.json --config=/private/path/printers.json \
   --credentials-env-file=/private/path/printer-credentials.env --store=data/printer.kvlog
 ```
 
@@ -28,8 +28,10 @@ See `config/printers.example.json`. Supply actual access codes at runtime throug
 ## Test
 
 ```sh
-sol project.sol test
+fpr sol project.sol test
 ```
+
+Or run `fpr check` / `fpr test` directly once `build/printer` is built with OpenSSL (`fpr sol project.sol build`).
 
 The extracted upstream care-policy suite passes. Sol tests create a fresh temporary Ed25519 identity, start the native demo gateway, check health/login/unauthenticated refusal, sign and verify a real challenge, read protected demo telemetry, reject challenge replay, then verify logout/revocation. No physical printer or production configuration is used.
 

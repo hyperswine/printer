@@ -82,10 +82,10 @@ save path state =
 # current log to .bak, publish renames the new snapshot into place. The tokens
 # are linear, so once begin succeeds every path must publish or abort; a
 # forgotten finish is a compile error, not a stray .tmp file.
-Staging 1 = Type (Staging String).
-Staged 1 = Type (Staged String).
-Begun 1 = Type (Begun Staging | NotBegun String).
-Prepared 1 = Type (Ready Staged | Blocked Staging String).
+Staging = Type 1 (Staging String).
+Staged = Type 1 (Staged String).
+Begun = Type 1 (Begun Staging | NotBegun String).
+Prepared = Type 1 (Ready Staged | Blocked Staging String).
 begin path raw = case F.writeText "{path}.tmp" raw of
     Err _ -> NotBegun "Could not save maintenance log. Your draft has been kept."
   | Ok _ -> Begun (Staging path).
